@@ -1,7 +1,7 @@
 # LLM evolutionary trajectory
 # Exact permutation tests for significant monotonic trends
-# Requires: six Results_*.xlsx workbooks in the "Outputs" folder
-# Programmed by Feng XIAO (updated on 2026-11-15)
+# Requires: the original six Results_*.xlsx workbooks plus Results_logical.xlsx in Outputs
+# Programmed by Feng XIAO (updated on 2026-11-27)
 
 # 0) Preparation
 # Load packages actually used
@@ -264,7 +264,83 @@ selected$PanelTitle <- vapply(
   character(1)
 )
 
-# 4.2) Export Excel result tables
+# 4.2) Additional exact permutation test: logical reasoning baseline gap
+# Six models only; this result is exported separately and is not plotted.
+# Keep the original nine-model registry, Holm families and Figure S1 unchanged.
+logical_book <- find_book("Results_logical")
+logical_gap <- as.data.frame(readxl::read_excel(logical_book, sheet = "Baseline_Gap_overall"))
+logical_gap_trend <- as.data.frame(readxl::read_excel(logical_book, sheet = "Baseline_Gap_Overall_Trend"))
+logical_model_order <- c("4o", "4.1", "5", "5.1", "5.2", "5.4")
+
+stopifnot(all(c("Agent", "Generation", "BaselineGap") %in% names(logical_gap)),
+          all(c("Spearman_rho", "p_value") %in% names(logical_gap_trend)),
+          nrow(logical_gap_trend) == 1L)
+logical_gap$Generation <- as.numeric(logical_gap$Generation)
+logical_gap <- logical_gap[order(logical_gap$Generation), , drop = FALSE]
+if (nrow(logical_gap) != 6L ||
+    !identical(logical_gap$Generation, as.numeric(1:6)) ||
+    !identical(as.character(logical_gap$Agent), logical_model_order)) {
+  stop("Expected exactly six ordered logical reasoning models in Baseline_Gap_overall.")
+}
+logical_y <- as.numeric(logical_gap$BaselineGap)
+if (any(!is.finite(logical_y)) || length(unique(logical_y)) < 2L) {
+  stop("Logical baseline gap contains missing, invalid or constant scores.")
+}
+
+# Generate every permutation of the six model labels (6! = 720).
+logical_perms <- matrix(integer(0), nrow = 1L, ncol = 0L)
+for (k in seq_len(6L)) {
+  old <- logical_perms
+  n_old <- nrow(old)
+  logical_perms <- matrix(NA_integer_, nrow = n_old * k, ncol = k)
+  for (at in seq_len(k)) {
+    ix <- ((at - 1L) * n_old + 1L):(at * n_old)
+    if (at > 1L) logical_perms[ix, seq_len(at - 1L)] <- old[, seq_len(at - 1L), drop = FALSE]
+    logical_perms[ix, at] <- k
+    if (at <= ncol(old)) logical_perms[ix, (at + 1L):k] <- old[, at:ncol(old), drop = FALSE]
+  }
+}
+stopifnot(nrow(logical_perms) == factorial(6), ncol(logical_perms) == 6L)
+
+# Two-sided exact test; average ranks preserve ties in the observed scores.
+logical_ranks <- rank(logical_y, ties.method = "average")
+logical_ry <- logical_ranks - mean(logical_ranks)
+logical_rx <- seq_len(6L) - mean(seq_len(6L))
+logical_den <- sqrt(sum(logical_rx^2) * sum(logical_ry^2))
+logical_null <- rowSums(
+  matrix(logical_ry[as.vector(logical_perms)], nrow = nrow(logical_perms), ncol = 6L) *
+    matrix(logical_rx, nrow = nrow(logical_perms), ncol = 6L, byrow = TRUE)
+) / logical_den
+logical_rho <- unname(cor(seq_len(6L), logical_y, method = "spearman"))
+logical_n_extreme <- sum(abs(logical_null) >= abs(logical_rho) - 1e-12)
+logical_p_exact <- logical_n_extreme / nrow(logical_perms)
+logical_original_rho <- as.numeric(logical_gap_trend$Spearman_rho[1])
+logical_original_p <- as.numeric(logical_gap_trend$p_value[1])
+logical_rho_matches <- isTRUE(all.equal(logical_rho, logical_original_rho, tolerance = 2e-5))
+logical_original_sig <- is.finite(logical_original_p) && logical_original_p <= 0.05
+if (!logical_rho_matches) {
+  warning("Logical baseline gap: exported Excel scores do not reproduce the original Spearman rho. Check full-precision data.")
+}
+
+logical_permutation_result <- data.frame(
+  Analysis = "Logical reasoning: perfect-accuracy minus human alignment",
+  N_Models = 6L,
+  N_Permutations = nrow(logical_perms),
+  N_Extreme_Permutations = logical_n_extreme,
+  OriginalRho = logical_original_rho,
+  ExcelRecomputedRho = logical_rho,
+  RhoMatches = logical_rho_matches,
+  RhoDifference = logical_rho - logical_original_rho,
+  OriginalP = logical_original_p,
+  OriginallySignificant = logical_original_sig,
+  PermutationP = logical_p_exact,
+  PermutationSignificant = logical_p_exact <= 0.05,
+  ConfirmingOriginal = logical_original_sig && logical_p_exact <= 0.05 && logical_rho_matches,
+  Result = if (!logical_rho_matches) "Check exported precision" else if (!logical_original_sig) "Originally not significant" else if (logical_p_exact <= 0.05) "Confirmed" else "Not confirmed",
+  stringsAsFactors = FALSE
+)
+
+# 4.3) Export Excel result tables
 # Values in the original workbook are not modified.
 selected <- selected %>%
   mutate(
@@ -275,7 +351,8 @@ selected <- selected %>%
 openxlsx::write.xlsx(
   list(
     Significant_Trends = selected,
-    All_Trend_Audit = results
+    All_Trend_Audit = results,
+    Logical_Baseline_Gap = logical_permutation_result
   ),
   file = file.path(output_dir, "Results_Permutation.xlsx"),
   overwrite = TRUE
@@ -356,8 +433,10 @@ ggsave(
 
 # 7) Completion messages
 message("Exact permutation analysis completed.")
-message("Originally significant trends: ", nrow(selected))
+message("Originally significant trends (nine models): ", nrow(selected))
 message("Permutation significant: ", sum(selected$PermutationSignificant))
 message("Full-precision agreement: ", sum(selected$RhoMatches), " / ", nrow(selected))
+print(logical_permutation_result)
+message("Logical baseline gap (6 models): exact permutation p = ", format(logical_p_exact, digits = 6))
 message("Figure saved to: ", file.path(output_dir, "viso_Permutation.pdf"))
 message("Results saved to: ", file.path(output_dir, "Results_Permutation.xlsx"))

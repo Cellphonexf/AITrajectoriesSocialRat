@@ -1,9 +1,10 @@
 # LLM evolutionary trajectory
-# Social vs. non-social alignment comparison
+# Social vs. mathematical / logical Human-alignment comparisons
 # Requires:
 # "Outputs/Results_SocialRat.xlsx"
 # "Outputs/Results_math.xlsx"
-# Programmed by Feng XIAO and Yining MAO (updated on 2026-10-19)
+# "Outputs/Results_logical.xlsx"
+# Programmed by Feng XIAO and Yining MAO (updated on 2026-11-27)
 
 
 # 0) Preparation
@@ -191,114 +192,187 @@ social_nonsocial_difference_long <- social_nonsocial_profile %>%
   arrange(Generation)
 
 
+# 12) Social vs. logical reasoning (independent six-model comparison)
+# Logical generations are numbered 1-6 in Results_logical.xlsx, whereas
+# Social generations are numbered 1-9. Match agents by name, not generation.
+logical_model_order <- c("4o", "4.1", "5", "5.1", "5.2", "5.4")
+
+logical_overall <- read.xlsx(
+  file.path(output_dir, "Results_logical.xlsx"), sheet = "Alignment_Overall"
+)
+
+logical_alignment <- logical_overall %>%
+  mutate(Agent = as.character(Agent)) %>%
+  filter(Agent %in% logical_model_order, Baseline == "Human baseline") %>%
+  transmute(Agent, Logical_Human = as.numeric(AlignmentPercent))
+
+social_alignment_logical <- social_alignment %>%
+  filter(Agent %in% logical_model_order) %>%
+  select(Agent, Social_Human)
+
+# Require exactly one finite Human-alignment score per common model.
+# Never silently drop models or use a many-to-many join.
+for (alignment_data in list(logical_alignment, social_alignment_logical)) {
+  if (anyDuplicated(alignment_data$Agent) ||
+      !setequal(alignment_data$Agent, logical_model_order)) {
+    stop("Social vs. logical requires one score for each of the six common models.")
+  }
+}
+
+social_logical_profile <- social_alignment_logical %>%
+  inner_join(logical_alignment, by = "Agent") %>%
+  mutate(
+    Generation = match(Agent, logical_model_order),
+    AlignmentDifference = Social_Human - Logical_Human
+  ) %>%
+  select(Agent, Generation, Social_Human, Logical_Human, AlignmentDifference) %>%
+  arrange(Generation)
+
+if (any(!is.finite(social_logical_profile$AlignmentDifference))) {
+  stop("Missing or non-finite Human-alignment score in Social vs. logical.")
+}
+
+# 12.1) Two-sided Spearman trend (same method as Social vs. math)
+social_logical_rho <- NA_real_
+social_logical_p <- NA_real_
+if (length(unique(social_logical_profile$AlignmentDifference)) > 1L) {
+  social_logical_test <- cor.test(
+    social_logical_profile$Generation,
+    social_logical_profile$AlignmentDifference,
+    method = "spearman", alternative = "two.sided", exact = FALSE
+  )
+  social_logical_rho <- unname(social_logical_test$estimate)
+  social_logical_p <- social_logical_test$p.value
+}
+
+# Bayes factor for a non-significant trend, following the rank-transform
+# approach used in the existing mathematical robustness analyses.
+social_logical_bf10 <- NA_real_
+if (is.finite(social_logical_p) && social_logical_p > 0.050) {
+  social_logical_bf10 <- calculate_rank_correlation_bf10(
+    social_logical_profile$Generation,
+    social_logical_profile$AlignmentDifference,
+    rscale_value = "medium"
+  )
+}
+
+social_logical_result <- data.frame(
+  Analysis = "Social minus Logical Human-alignment difference",
+  Baseline = "Human baseline",
+  N_Models = nrow(social_logical_profile),
+  Spearman_rho = social_logical_rho,
+  p_value = social_logical_p,
+  Significant = social_logical_p <= 0.050,
+  Direction = case_when(
+    is.na(social_logical_rho) ~ NA_character_,
+    social_logical_rho > 0 ~ "Increasing relative Social alignment",
+    social_logical_rho < 0 ~ "Increasing relative Logical alignment",
+    TRUE ~ "No monotonic direction"
+  ),
+  BF10 = social_logical_bf10,
+  BF_method = if (is.na(social_logical_bf10)) NA_character_ else "rank correlation",
+  BF_rscale = if (is.na(social_logical_bf10)) NA_character_ else "medium"
+)
+
+
 # 13) Export analysis results
+# Preserve the four original mathematical result sheets and append two logical sheets.
 write.xlsx(
   list(
     Alignment_Difference_Overall = model_specific_difference,
     Alignment_Difference_By_Test = social_math_test_profile,
     Alignment_Diff_Overall_Trend = social_nonsocial_result,
-    Alignment_Difference_Test_Trend = social_math_test_result
+    Alignment_Difference_Test_Trend = social_math_test_result,
+    Alignment_Difference_Logical = social_logical_profile,
+    Alignment_Diff_Logical_Trend = social_logical_result
   ), file = file.path(output_dir, "Results_social_vs_nonsocial.xlsx"), overwrite = TRUE
 )
 
-
-# 14) Completion messages
-message("Social vs. Non-social Human-alignment comparison completed.")
-message("One developmental trajectory was tested:")
-message("Social minus Non-social Human-alignment difference.")
+message("Independent Social vs. math and Social vs. logical analyses completed.")
 message("Results saved to: ", file.path(output_dir, "Results_social_vs_nonsocial.xlsx"))
 
 
-# 15) Visualization: Social vs. Non-social developmental difference
-# Plot social minus non-social human alignment; positive values favor social alignment.
-# Add a fitted line only for a significant trend.
-model_labels <- c("GPT-3.5", "GPT-4", "GPT-4o", "GPT-4.1", "GPT-5", "GPT-5.1", "GPT-5.2", "GPT-5.3", "GPT-5.4")
-
+# 15) Visualization: two independent developmental difference trajectories
+# Positive difference = greater Social Human alignment.
+# Shared y-axis limits; each panel retains its own model sample.
+model_labels <- paste0("GPT-", model_order)
+logical_model_labels <- paste0("GPT-", logical_model_order)
 blue_color <- "#3b85bd"
-
 blue_trend_color <- scales::alpha(blue_color, 0.80)
-
 reference_color <- "grey70"
-
-# Convert text size from points to mm.
 figure_text_size <- 6 / ggplot2::.pt
 
-# 15.2) Prepare visualization data
-gap_plot_data <- social_nonsocial_difference_long %>%
-  arrange(Generation)
+gap_plot_data <- social_nonsocial_difference_long %>% arrange(Generation)
+logical_gap_plot_data <- social_logical_profile %>% arrange(Generation)
 
-# 15.3) Extract formal trend significance
-alignment_difference_significant <- social_nonsocial_result$Significant[1]
+# Preserve the original symmetric y-axis rule, now applied to both panels.
+max_gap <- max(abs(c(gap_plot_data$AlignmentDifference,
+                     logical_gap_plot_data$AlignmentDifference)), na.rm = TRUE)
+y_limit <- max(20, ceiling((max_gap + 7) / 10) * 10)
 
-# 15.4) Determine symmetric y-axis limits
-# Center the y axis on zero with space for labels.
-max_gap <- max(abs(gap_plot_data$AlignmentDifference), na.rm = TRUE)
+plot_alignment_difference <- function(data, significant, labels, tag, title,
+                                      show_y_title = TRUE) {
+  p <- ggplot(data, aes(x = Generation, y = AlignmentDifference)) +
+    geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.30,
+               color = reference_color)
 
-y_limit <- ceiling((max_gap + 7) / 10) * 10
+  if (length(significant) == 1L && isTRUE(significant)) {
+    p <- p + geom_smooth(method = "lm", formula = y ~ x, se = FALSE,
+                         linewidth = 0.90, color = blue_trend_color,
+                         show.legend = FALSE)
+  }
 
-# Maintain at least ±20 percentage points
-# for sufficient plotting space.
-y_limit <- max(y_limit, 20)
+  y_title <- NULL
+  if (show_y_title) y_title <- "Alignment difference"
 
-# 15.5) Base figure
-viso_social_nonsocial <- ggplot(gap_plot_data, aes(x = Generation, y = AlignmentDifference)) +
-  geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.30, color = reference_color)
-
-# 15.6) Significant fitted trend
-if(length(alignment_difference_significant) == 1 && isTRUE(alignment_difference_significant)){
-  viso_social_nonsocial <- viso_social_nonsocial +
-    geom_smooth(
-      aes(x = Generation, y = AlignmentDifference),
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = blue_trend_color,
-      show.legend = FALSE
+  p +
+    geom_line(color = blue_color, linewidth = 0.48) +
+    geom_point(color = blue_color, shape = 1, size = 1.75, stroke = 0.70) +
+    geom_text(aes(label = sprintf("%.1f%%", AlignmentDifference)),
+              color = blue_color, size = figure_text_size, vjust = -0.95,
+              show.legend = FALSE) +
+    scale_x_continuous(limits = c(1, length(labels)), breaks = seq_along(labels),
+                       labels = labels, expand = expansion(mult = c(0.025, 0.025))) +
+    scale_y_continuous(breaks = seq(-y_limit, y_limit, by = 10),
+                       labels = scales::label_number(suffix = "%")) +
+    coord_cartesian(ylim = c(-y_limit, y_limit), clip = "off") +
+    labs(tag = tag, title = title, x = "LLM generation", y = y_title) +
+    theme_classic(base_size = 6) +
+    theme(
+      axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, color = "black", size = 6),
+      axis.title.x = element_text(color = "black", size = 6),
+      axis.text.y = element_text(color = "black", size = 6),
+      axis.title.y = element_text(angle = 90, hjust = 0.5, vjust = 0.5,
+                                  color = "black", size = 6, margin = margin(r = 3)),
+      legend.position = "none",
+      plot.title.position = "panel",
+      plot.title = element_text(size = 6, face = "bold", hjust = 0.5),
+      plot.tag = element_text(face = "bold", size = 6),
+      plot.tag.position = c(0, 1),
+      plot.margin = margin(4, 5, 4, 4)
     )
-
 }
 
-# 15.7) Add trajectory, points, labels, scales, and theme
-viso_social_nonsocial <- viso_social_nonsocial +
-  geom_line(color = blue_color, linewidth = 0.48) +
-  geom_point(color = blue_color, shape = 1, size = 1.75, stroke = 0.70) +
-  geom_text(
-    aes(x = Generation, y = AlignmentDifference, label = sprintf("%.1f%%", AlignmentDifference)),
-    color = blue_color,
-    size = figure_text_size,
-    vjust = -0.95,
-    show.legend = FALSE
-  ) +
-  scale_x_continuous(limits = c(1, 9), breaks = 1:9, labels = model_labels, expand = expansion(mult = c(0.025, 0.025))) +
-  scale_y_continuous(breaks = seq(-y_limit, y_limit, by = 10), labels = scales::label_number(suffix = "%")) +
-  coord_cartesian(ylim = c(-y_limit, y_limit), clip = "off") +
-  labs(title = "Social vs. Non-social alignment", x = "LLM generation", y = "Alignment difference") +
-  theme_classic(base_size = 6) +
-  theme(
-    axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, color = "black", size = 6),
-    axis.title.x = element_text(color = "black", size = 6),
-    axis.text.y = element_text(color = "black", size = 6),
-    axis.title.y = element_text(color = "black", size = 6),
-    legend.position = "none",
-    plot.title.position = "panel",
-    plot.title = element_text(size = 6, face = "bold", hjust = 0.5),
-    plot.margin = margin(4, 5, 4, 4)
-  )
-
-viso_social_nonsocial
-
-# 15.8) Save figure
-ggsave(
-  file.path(output_dir, "viso_social_vs_nonsocial.pdf"),
-  plot = viso_social_nonsocial,
-  width = 3,
-  height = 3,
-  units = "in",
-  device = grDevices::pdf
+# Panel a: Social vs. mathematical problem-solving (original nine models)
+panel_a <- plot_alignment_difference(
+  gap_plot_data, social_nonsocial_result$Significant[1], model_labels,
+  "a", "Social vs. mathematical problem-solving"
 )
 
+# Panel b: Social vs. logical reasoning (six common models)
+panel_b <- plot_alignment_difference(
+  logical_gap_plot_data, social_logical_result$Significant[1], logical_model_labels,
+  "b", "Social vs. logical reasoning", show_y_title = FALSE
+)
 
-# 16) Visualization completion messages
+viso_social_nonsocial <- panel_a + panel_b +
+  plot_layout(ncol = 2, nrow = 1, widths = c(1, 1))
+
+print(viso_social_nonsocial)
+
+ggsave(file.path(output_dir, "viso_social_vs_nonsocial.pdf"),
+       plot = viso_social_nonsocial, width = 6, height = 3, units = "in",
+       device = grDevices::pdf)
+
 message("Social vs. Non-social Human-alignment-difference visualization completed.")
 message("Figure saved to: ", file.path(output_dir, "viso_social_vs_nonsocial.pdf"))
