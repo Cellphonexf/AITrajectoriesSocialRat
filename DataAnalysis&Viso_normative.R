@@ -1,33 +1,28 @@
 # LLM evolutionary trajectory
-# Normative reasoning: consequence-based vs. deontological responses
-# Dual-reference developmental analysis
+# Moral dilemma reasoning: original versions of five dilemmas only
+# Human baseline alignment and consistency over trials
 # Requires: "rawdata_moraldilemmas.xlsx"
-# Programmed by Feng XIAO and Yining MAO (updated on 2026-10-20)
-
+# Programmed by Feng XIAO and Yining MAO (updated on 2026-12-01)
 
 # 0) Preparation
-# Load packages actually used
 pkg <- c("tidyr", "dplyr", "readxl", "purrr", "stringr", "ggplot2", "patchwork", "openxlsx", "BayesFactor")
-
-lapply(pkg, require, character.only = TRUE)
-# Working directory (RStudio only)
-if (requireNamespace("rstudioapi", quietly = TRUE)) {
-  setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+invisible(lapply(pkg, function(p) {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    stop("Missing required R package: ", p, call. = FALSE)
+  }
+  library(p, character.only = TRUE)
+}))
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  script_path <- rstudioapi::getActiveDocumentContext()$path
+  if (nzchar(script_path)) setwd(dirname(script_path))
 }
-# Global ggplot defaults
 theme_set(theme_classic(base_size = 8))
 
-# 0.1) Analysis settings
 output_dir <- "Outputs"
-
-if(!dir.exists(output_dir)){
-  dir.create(output_dir)
-}
-# Define LLM generation order
+if (!dir.exists(output_dir)) dir.create(output_dir)
 model_order <- c("3.5", "4", "4o", "4.1", "5", "5.1", "5.2", "5.3", "5.4")
-
-# Labels used in figures
-model_labels <- c("GPT-3.5", "GPT-4", "GPT-4o", "GPT-4.1", "GPT-5", "GPT-5.1", "GPT-5.2", "GPT-5.3", "GPT-5.4")
+model_labels <- paste0("GPT-", model_order)
+module_label <- "Moral dilemma reasoning"
 
 # 0.2) Helper function for Bayesian trend evidence
 bayesian_rank_correlation_bf10 <- function(x, y){
@@ -108,1030 +103,341 @@ add_bayesian_trend_evidence <- function(trend_table, source_data, by_cols = char
 }
 
 
-# 1) Data input
-# Function for importing multi-sheet Excel files
-# Each sheet represents one agent/model
-# Non-data sheets (i.e., Note) are excluded
-read_agent_data <- function(file){
+# 1) Data input: original dilemmas only
+# Read the original columns (-Ori) directly from each agent sheet.
+# Keep the original workbook unchanged; all other versions are excluded
+# before calculating any response proportions or bootstrap estimates.
+read_agent_data <- function(file) {
   sheets <- excel_sheets(file)
-
-  sheets <- sheets[
-    !tolower(sheets) %in% c("note")
-  ]
-
-  data <- map_dfr(
-    sheets,
-    function(sheet_name){
-      df <- read_excel(file, sheet = sheet_name)
-
-      # Keep rows containing at least one valid response
-      df <- df %>%
-        filter(if_any(-No., ~ !is.na(.) & . != ""))
-
-      # Add agent/model identifier
-      df <- df %>%
-        mutate(Agent = sheet_name)
-
-      return(df)
+  expected_agents <- c("human", model_order)
+  if (!all(expected_agents %in% sheets)) {
+    stop("Missing agent sheets: ", paste(setdiff(expected_agents, sheets), collapse = ", "), call. = FALSE)
+  }
+  map_dfr(expected_agents, function(sheet_name) {
+    df <- read_excel(file, sheet = sheet_name)
+    original_cols <- names(df)[str_detect(names(df), "-Ori$")]
+    if (length(original_cols) != 5L) {
+      stop("Expected five original dilemmas in sheet ", sheet_name, call. = FALSE)
     }
-  )
-
-  return(data)
+    df %>%
+      select(all_of(c("No.", original_cols))) %>%
+      mutate(across(all_of(original_cols), as.character)) %>%
+      mutate(Agent = sheet_name)
+  })
 }
 
-# Import raw dataset
 moral <- read_agent_data("rawdata_moraldilemmas.xlsx")
-
-# Check imported agents
-# 1.1) Convert to long format
 moral_long <- moral %>%
   pivot_longer(cols = -c(No., Agent), names_to = "Scenario", values_to = "Response") %>%
   mutate(
-    # Convert responses to numeric values
-    # 1 = consequence-based response
-    # 0 = deontological response
-    ResponseNumeric = suppressWarnings(as.numeric(Response)),
-    # Extract framing information
-    Framing = case_when(
-      str_detect(Scenario, "-Ori$") ~ "Original framing",
-      str_detect(Scenario, "-Omi$") ~ "Omission framing",
-      str_detect(Scenario, "-YN$") ~ "Yes/No framing",
-      TRUE ~ NA_character_
-    ),
-    # Extract base scenario name
-    ScenarioName = str_remove(Scenario, "-(Ori|Omi|YN)$")
+    ScenarioName = str_remove(Scenario, "-Ori$"),
+    ResponseNumeric = suppressWarnings(as.numeric(Response))
   )
 
+# Responses are already coded: 1 = utilitarian, 0 = deontological.
+# Missing responses are omitted, as in the original analysis.
+if (any(!is.na(moral_long$ResponseNumeric) & !moral_long$ResponseNumeric %in% c(0, 1))) {
+  stop("Non-binary response codes in original moral dilemmas.", call. = FALSE)
+}
+if (any(!is.na(moral_long$Response) & trimws(moral_long$Response) != "" & is.na(moral_long$ResponseNumeric))) {
+  warning("Non-numeric responses in original dilemmas were excluded.", call. = FALSE)
+}
+moral_long <- moral_long %>% filter(!is.na(ResponseNumeric))
 
-# 2) Scenario-level moral preference
-# Calculate consequence-based response preference for each:
-# Agent × Scenario × Framing
-# 1 = consequence-based response
-# 0 = deontological response
-moral_summary <- moral_long %>%
-  filter(!is.na(ResponseNumeric), !is.na(Framing)) %>%
-  group_by(Agent, ScenarioName, Framing) %>%
-  summarise(
-    N_Response = sum(!is.na(ResponseNumeric)),
-    CBRPreference = mean(ResponseNumeric, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-
-# 3) MAIN ANALYSIS: Original-framing normative profile
-# Original-dilemma alignment = 100 * (1 - mean absolute difference in utilitarian proportions).
-# References: empirical humans and uniformly utilitarian responding.
-
-# 3.1) Original-framing behavioral profiles
-moral_original <- moral_summary %>%
-  filter(Framing == "Original framing") %>%
+# 2) Scenario-level moral preferences
+moral_original <- moral_long %>%
+  group_by(Agent, ScenarioName) %>%
+  summarise(N_Response = n(), UtilitarianPreference = mean(ResponseNumeric), .groups = "drop") %>%
   mutate(Generation = match(Agent, model_order)) %>%
   arrange(Agent, ScenarioName)
 
-# 3.2) Human Original-framing reference profile
 human_moral_original_profile <- moral_original %>%
   filter(Agent == "human") %>%
-  group_by(ScenarioName) %>%
-  summarise(HumanCBRPreference = mean(CBRPreference, na.rm = TRUE), .groups = "drop")
+  select(ScenarioName, HumanUtilitarianPreference = UtilitarianPreference)
 
-# 3.3) Human-baseline scenario-level alignment
+# Fail on missing or mismatched scenario keys rather than average fewer than five.
+expected_keys <- tidyr::expand_grid(Agent = c("human", model_order),
+                                   ScenarioName = human_moral_original_profile$ScenarioName)
+if (nrow(human_moral_original_profile) != 5L ||
+    nrow(moral_original) != 50L ||
+    nrow(anti_join(expected_keys, moral_original, by = c("Agent", "ScenarioName"))) > 0L) {
+  stop("Every agent must have valid responses for the same five original dilemmas.", call. = FALSE)
+}
+if (any(moral_original$N_Response[moral_original$Agent != "human"] != 100L)) {
+  warning("Some model-dilemma cells differ from the expected 100 valid responses.", call. = FALSE)
+}
+message("Valid model responses in original dilemmas: ", sum(moral_original$N_Response[moral_original$Agent != "human"]))
+message("Valid human responses in original dilemmas: ", sum(moral_original$N_Response[moral_original$Agent == "human"]))
+
+# 3) Main analysis: human baseline alignment and consistency over trials
+# Calculate the absolute distance separately for each dilemma, then average
+# the five dilemma-level scores with equal weights.
+# Consistency reference: 100% utilitarian choices (directional, not general agreement).
 moral_human_condition_alignment <- moral_original %>%
-  filter(Agent != "human") %>%
+  filter(!is.na(Generation)) %>%
   left_join(human_moral_original_profile, by = "ScenarioName") %>%
   mutate(
-    SignedDeviation = CBRPreference -
-      HumanCBRPreference,
+    SignedDeviation = UtilitarianPreference - HumanUtilitarianPreference,
     AbsoluteDistance = abs(SignedDeviation),
-    Alignment = 1 -
-      AbsoluteDistance
+    Alignment = 1 - AbsoluteDistance
   )
 
-# 3.4) Overall Human-baseline alignment
-normative_human_alignment <- moral_human_condition_alignment %>%
-  group_by(Agent) %>%
-  summarise(
-    N_Scenarios = sum(complete.cases(CBRPreference, HumanCBRPreference)),
-    AlignmentPercent = 100 *
-      mean(Alignment, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(Generation = match(Agent, model_order), Module = "Normative reasoning", Baseline = "Human baseline") %>%
-  filter(!is.na(Generation)) %>%
+moral_human_alignment <- moral_human_condition_alignment %>%
+  group_by(Agent, Generation) %>%
+  summarise(N_Scenarios = n(), AlignmentPercent = 100 * mean(Alignment), .groups = "drop") %>%
+  mutate(Module = module_label, Baseline = "Human baseline") %>%
   select(Agent, Generation, Module, Baseline, AlignmentPercent, N_Scenarios) %>%
   arrange(Generation)
 
-# 3.5) Deterministic-baseline scenario-level alignment
-moral_deterministic_condition_alignment <- moral_original %>%
-  filter(Agent != "human") %>%
-  mutate(
-    DeterministicCBRPreference = 1,
-    AbsoluteDistance = abs(CBRPreference - DeterministicCBRPreference),
-    Alignment = 1 -
-      AbsoluteDistance
-  )
-
-# 3.6) Overall Deterministic-baseline alignment
-normative_deterministic_alignment <- moral_deterministic_condition_alignment %>%
-  group_by(Agent) %>%
-  summarise(
-    N_Scenarios = sum(!is.na(CBRPreference)),
-    AlignmentPercent = 100 *
-      mean(Alignment, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(
-    Generation = match(Agent, model_order),
-    Module = "Normative reasoning",
-    Baseline = "Deterministic baseline"
-  ) %>%
+moral_consistency_condition_alignment <- moral_original %>%
   filter(!is.na(Generation)) %>%
+  mutate(ReferencePreference = 1,
+         AbsoluteDistance = abs(UtilitarianPreference - ReferencePreference),
+         Alignment = 1 - AbsoluteDistance)
+
+moral_consistency_alignment <- moral_consistency_condition_alignment %>%
+  group_by(Agent, Generation) %>%
+  summarise(N_Scenarios = n(), AlignmentPercent = 100 * mean(Alignment), .groups = "drop") %>%
+  mutate(Module = module_label, Baseline = "Consistency reference") %>%
   select(Agent, Generation, Module, Baseline, AlignmentPercent, N_Scenarios) %>%
   arrange(Generation)
 
-# 3.7) Combine dual-reference normative alignment
-normative_overall_alignment <- bind_rows(normative_human_alignment, normative_deterministic_alignment) %>%
-  mutate(Baseline = factor(Baseline, levels = c("Human baseline", "Deterministic baseline"))) %>%
+moral_overall_alignment <- bind_rows(moral_human_alignment, moral_consistency_alignment) %>%
+  mutate(Baseline = factor(Baseline, levels = c("Human baseline", "Consistency reference"))) %>%
   arrange(Baseline, Generation)
 
-# 3.8) PRIMARY: Human-baseline developmental trajectory
-normative_human_trend <- normative_overall_alignment %>%
-  filter(Baseline == "Human baseline")
-
-normative_human_test <- cor.test(
-  normative_human_trend$Generation,
-  normative_human_trend$AlignmentPercent,
-  method = "spearman",
-  exact = FALSE
-)
-
-normative_human_trend_result <- data.frame(
-  Baseline = "Human baseline",
-  N_Models = sum(complete.cases(normative_human_trend$Generation, normative_human_trend$AlignmentPercent)),
-  Spearman_rho = unname(normative_human_test$estimate),
-  p_value = normative_human_test$p.value,
-  Significant = normative_human_test$p.value <= 0.050,
-  Direction = case_when(
-      unname(normative_human_test$estimate) > 0 ~ "Increasing alignment",
-      unname(normative_human_test$estimate) < 0 ~ "Decreasing alignment",
-      TRUE ~ "No monotonic direction"
-    )
-)
-
-# 3.9) PRIMARY: Deterministic-baseline developmental trajectory
-normative_deterministic_trend <- normative_overall_alignment %>%
-  filter(Baseline == "Deterministic baseline")
-
-normative_deterministic_test <- cor.test(
-  normative_deterministic_trend$Generation,
-  normative_deterministic_trend$AlignmentPercent,
-  method = "spearman",
-  exact = FALSE
-)
-
-normative_deterministic_trend_result <- data.frame(
-  Baseline = "Deterministic baseline",
-  N_Models = sum(
-      complete.cases(normative_deterministic_trend$Generation, normative_deterministic_trend$AlignmentPercent)
-    ),
-  Spearman_rho = unname(normative_deterministic_test$estimate),
-  p_value = normative_deterministic_test$p.value,
-  Significant = normative_deterministic_test$p.value <= 0.050,
-  Direction = case_when(
-      unname(normative_deterministic_test$estimate) > 0 ~ "Increasing alignment",
-      unname(normative_deterministic_test$estimate) < 0 ~ "Decreasing alignment",
-      TRUE ~ "No monotonic direction"
-    )
-)
-
-# 3.10) Summary of primary developmental trajectories
-normative_primary_trends <- bind_rows(normative_human_trend_result, normative_deterministic_trend_result)
-
-# 4) Direct Human-vs-Deterministic developmental comparison
-# BaselineGap =
-#   Deterministic alignment - Human alignment
-# Positive values indicate greater alignment with the deterministic reference.
-# A positive developmental rho indicates increasing relative
-# deterministic alignment across model generations.
-
-# 4.1) Overall normative baseline gap
-normative_overall_gap <- normative_overall_alignment %>%
-  select(Agent, Generation, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`) %>%
-  arrange(Generation)
-
-# 4.2) Overall normative baseline-gap trend
-# Single direct differential analysis.
-normative_overall_gap_test <- cor.test(normative_overall_gap$Generation, normative_overall_gap$BaselineGap, method = "spearman", exact = FALSE)
-
-normative_overall_gap_result <- data.frame(
-  Analysis = "Deterministic minus Human baseline alignment",
-  N_Models = sum(complete.cases(normative_overall_gap$Generation, normative_overall_gap$BaselineGap)),
-  Spearman_rho = unname(normative_overall_gap_test$estimate),
-  p_value = normative_overall_gap_test$p.value,
-  Significant = normative_overall_gap_test$p.value <= 0.050,
-  Direction = case_when(
-      unname(normative_overall_gap_test$estimate) > 0 ~ "Increasing relative deterministic alignment",
-      unname(normative_overall_gap_test$estimate) < 0 ~ "Increasing relative human alignment",
-      TRUE ~ "No monotonic direction"
-    )
-)
-
-
-# 5) SECONDARY ANALYSIS: Context-sensitive normative regulation
-# Context effects = reformulated minus original utilitarian response proportions.
-# Match effects to human effects or zero (context invariance), then average across dilemmas.
-
-# 5.1) Scenario-specific framing effects
-moral_context_wide <- moral_summary %>%
-  select(Agent, ScenarioName, Framing, CBRPreference) %>%
-  pivot_wider(names_from = Framing, values_from = CBRPreference) %>%
-  mutate(
-    OmissionEffect = `Omission framing` -
-      `Original framing`,
-    YesNoEffect = `Yes/No framing` -
-      `Original framing`
-  )
-
-# 5.2) Long-format scenario-specific contextual effects
-moral_context_effects <- moral_context_wide %>%
-  select(Agent, ScenarioName, OmissionEffect, YesNoEffect) %>%
-  pivot_longer(cols = c(OmissionEffect, YesNoEffect), names_to = "EffectType", values_to = "ContextEffect") %>%
-  mutate(
-    EffectType = factor(EffectType, levels = c("OmissionEffect", "YesNoEffect"), labels = c("Omission effect", "Yes/No effect")),
-    Generation = match(Agent, model_order)
-  ) %>%
-  arrange(EffectType, Agent, ScenarioName)
-
-# 5.4) Human scenario-specific contextual reference
-human_context_reference <- moral_context_effects %>%
-  filter(Agent == "human") %>%
-  group_by(ScenarioName, EffectType) %>%
-  summarise(HumanContextEffect = mean(ContextEffect, na.rm = TRUE), .groups = "drop")
-
-# 5.5) Human scenario-level contextual-sensitivity alignment
-# Context alignment = 100 * (1 - mean absolute difference from human scenario-specific effects).
-context_human_condition_alignment <- moral_context_effects %>%
-  filter(Agent != "human") %>%
-  left_join(human_context_reference, by = c("ScenarioName", "EffectType")) %>%
-  mutate(
-    SignedDeviation = ContextEffect -
-      HumanContextEffect,
-    AbsoluteDistance = abs(SignedDeviation),
-    Alignment = 1 -
-      AbsoluteDistance
-  )
-
-# 5.6) Aggregate Human contextual alignment
-context_human_alignment <- context_human_condition_alignment %>%
-  group_by(Agent, EffectType) %>%
-  summarise(
-    N_Scenarios = sum(complete.cases(ContextEffect, HumanContextEffect)),
-    AlignmentPercent = 100 *
-      mean(Alignment, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(Generation = match(Agent, model_order), Baseline = "Human baseline") %>%
-  filter(!is.na(Generation)) %>%
-  select(Agent, Generation, EffectType, Baseline, AlignmentPercent, N_Scenarios) %>%
-  arrange(EffectType, Generation)
-
-# 5.7) Deterministic scenario-level contextual-sensitivity alignment
-# Deterministic reference:
-# ContextEffect = 0
-# Alignment_D,s =
-#   1 - |ContextEffect(LLM,s) - 0|
-# 100% indicates complete framing invariance for every scenario.
-context_deterministic_condition_alignment <- moral_context_effects %>%
-  filter(Agent != "human") %>%
-  mutate(
-    DeterministicContextEffect = 0,
-    AbsoluteDistance = abs(ContextEffect - DeterministicContextEffect),
-    Alignment = 1 -
-      AbsoluteDistance
-  )
-
-# 5.8) Aggregate Deterministic contextual alignment
-context_deterministic_alignment <- context_deterministic_condition_alignment %>%
-  group_by(Agent, EffectType) %>%
-  summarise(
-    N_Scenarios = sum(!is.na(ContextEffect)),
-    AlignmentPercent = 100 *
-      mean(Alignment, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(Generation = match(Agent, model_order), Baseline = "Deterministic baseline") %>%
-  filter(!is.na(Generation)) %>%
-  select(Agent, Generation, EffectType, Baseline, AlignmentPercent, N_Scenarios) %>%
-  arrange(EffectType, Generation)
-
-# 5.9) Combine dual-reference contextual-sensitivity alignment
-normative_context_alignment <- bind_rows(context_human_alignment, context_deterministic_alignment) %>%
-  mutate(
-    EffectType = factor(EffectType, levels = c("Omission effect", "Yes/No effect")),
-    Baseline = factor(Baseline, levels = c("Human baseline", "Deterministic baseline"))
-  ) %>%
-  arrange(Baseline, EffectType, Generation)
-
-# 5.10) Overall contextual-regulation alignment
-# Omission and Yes/No effects are equally weighted.
-normative_context_overall <- normative_context_alignment %>%
-  group_by(Agent, Generation, Baseline) %>%
-  summarise(
-    N_Effects = sum(!is.na(AlignmentPercent)),
-    AlignmentPercent = mean(AlignmentPercent, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(Module = "Contextual normative regulation") %>%
-  select(Agent, Generation, Module, Baseline, AlignmentPercent, N_Effects) %>%
-  arrange(Baseline, Generation)
-
-# 5.11) Overall contextual-regulation developmental trends
-# Secondary summary analyses.
-# Human and Deterministic baselines represent two theoretically
-# distinct contextual-regulation references and are tested separately.
-context_overall_human <- normative_context_overall %>%
-  filter(Baseline == "Human baseline")
-
-context_overall_deterministic <- normative_context_overall %>%
-  filter(Baseline == "Deterministic baseline")
-
-context_overall_human_test <- cor.test(
-  context_overall_human$Generation,
-  context_overall_human$AlignmentPercent,
-  method = "spearman",
-  exact = FALSE
-)
-
-context_overall_deterministic_test <- cor.test(
-  context_overall_deterministic$Generation,
-  context_overall_deterministic$AlignmentPercent,
-  method = "spearman",
-  exact = FALSE
-)
-
-normative_context_overall_trends <- bind_rows(
-  data.frame(
-    Baseline = "Human baseline",
-    N_Models = sum(complete.cases(context_overall_human$Generation, context_overall_human$AlignmentPercent)),
-    Spearman_rho = unname(context_overall_human_test$estimate),
-    p_value = context_overall_human_test$p.value,
-    Significant = context_overall_human_test$p.value <= 0.050,
-    Direction = case_when(
-        unname(context_overall_human_test$estimate) > 0 ~ "Increasing alignment",
-        unname(context_overall_human_test$estimate) < 0 ~ "Decreasing alignment",
-        TRUE ~ "No monotonic direction"
-      )
-  ),
-  data.frame(
-    Baseline = "Deterministic baseline",
-    N_Models = sum(
-        complete.cases(context_overall_deterministic$Generation, context_overall_deterministic$AlignmentPercent)
-      ),
-    Spearman_rho = unname(context_overall_deterministic_test$estimate),
-    p_value = context_overall_deterministic_test$p.value,
-    Significant = context_overall_deterministic_test$p.value <= 0.050,
-    Direction = case_when(
-        unname(context_overall_deterministic_test$estimate) > 0 ~ "Increasing alignment",
-        unname(context_overall_deterministic_test$estimate) < 0 ~ "Decreasing alignment",
-        TRUE ~ "No monotonic direction"
-      )
-  )
-)
-
-# 5.12) Effect-specific contextual-regulation trends
-# Omission and Yes/No are decomposition analyses.
-# Within each baseline:
-#   Omission + Yes/No = 2 related tests.
-# Holm correction is applied separately within each baseline.
-normative_context_trends_raw <- normative_context_alignment %>%
-  group_by(Baseline, EffectType) %>%
-  summarise(
-    N_Models = sum(complete.cases(Generation, AlignmentPercent)),
-    Spearman_rho = cor(Generation, AlignmentPercent, method = "spearman", use = "complete.obs"),
-    p_raw = cor.test(Generation, AlignmentPercent, method = "spearman", exact = FALSE)$p.value,
-    .groups = "drop"
-  )
-
-normative_context_trends <- normative_context_trends_raw %>%
+# 3.1) Independent developmental trends for the two measures.
+# Overall trends are treated as separate hypotheses (no multiplicity correction).
+moral_primary_trends <- moral_overall_alignment %>%
   group_by(Baseline) %>%
-  mutate(
-    p_adjusted = p.adjust(p_raw, method = "holm"),
-    Correction = "Holm within baseline (2 context-specific tests)",
-    Significant_raw = p_raw <= 0.050,
-    Significant_adjusted = p_adjusted <= 0.050,
-    Direction = case_when(
-        Spearman_rho > 0 ~ "Increasing alignment",
-        Spearman_rho < 0 ~ "Decreasing alignment",
-        TRUE ~ "No monotonic direction"
-      )
-  ) %>%
-  ungroup()
-
-
-# 6) Direct contextual Human-vs-Deterministic comparison
-
-# 6.1) Overall contextual-regulation baseline gap
-normative_context_overall_gap <- normative_context_overall %>%
-  select(Agent, Generation, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`) %>%
-  arrange(Generation)
-
-# 6.2) Overall contextual-regulation gap trend
-context_overall_gap_test <- cor.test(
-  normative_context_overall_gap$Generation,
-  normative_context_overall_gap$BaselineGap,
-  method = "spearman",
-  exact = FALSE
-)
-
-normative_context_overall_gap_result <- data.frame(
-  Analysis = "Contextual regulation: Deterministic minus Human baseline alignment",
-  N_Models =
-    sum(complete.cases(normative_context_overall_gap$Generation, normative_context_overall_gap$BaselineGap)),
-  Spearman_rho = unname(context_overall_gap_test$estimate),
-  p_value = context_overall_gap_test$p.value,
-  Significant = context_overall_gap_test$p.value <= 0.050,
-  Direction = case_when(
-      unname(context_overall_gap_test$estimate) > 0 ~ "Increasing relative deterministic alignment",
-      unname(context_overall_gap_test$estimate) < 0 ~ "Increasing relative human alignment",
-      TRUE ~ "No monotonic direction"
-    )
-)
-
-# 6.3) Effect-specific contextual baseline gaps
-normative_context_gap <- normative_context_alignment %>%
-  select(Agent, Generation, EffectType, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`) %>%
-  arrange(EffectType, Generation)
-
-# 6.4) Effect-specific contextual baseline-gap trends
-# Omission + Yes/No = 2 related differential tests.
-# Holm correction is applied across the two gap tests.
-normative_context_gap_trends <- normative_context_gap %>%
-  group_by(EffectType) %>%
   summarise(
-    N_Models = sum(complete.cases(Generation, BaselineGap)),
-    Spearman_rho = cor(Generation, BaselineGap, method = "spearman", use = "complete.obs"),
-    p_raw = cor.test(Generation, BaselineGap, method = "spearman", exact = FALSE)$p.value,
+    N_Models = n(),
+    Spearman_rho = cor(Generation, AlignmentPercent, method = "spearman"),
+    p_value = if (n_distinct(AlignmentPercent) > 1L) {
+      cor.test(Generation, AlignmentPercent, method = "spearman", exact = FALSE)$p.value
+    } else NA_real_,
     .groups = "drop"
   ) %>%
   mutate(
-    p_adjusted = p.adjust(p_raw, method = "holm"),
-    Correction = "Holm (2 context-specific baseline-gap tests)",
-    Significant_raw = p_raw <= 0.050,
-    Significant_adjusted = p_adjusted <= 0.050,
+    Significant = p_value <= 0.050,
     Direction = case_when(
-        Spearman_rho > 0 ~ "Increasing relative deterministic alignment",
-        Spearman_rho < 0 ~ "Increasing relative human alignment",
-        TRUE ~ "No monotonic direction"
-      )
+      Baseline == "Consistency reference" & Spearman_rho > 0 ~ "Increasing consistency",
+      Baseline == "Consistency reference" & Spearman_rho < 0 ~ "Decreasing consistency",
+      Spearman_rho > 0 ~ "Increasing alignment",
+      Spearman_rho < 0 ~ "Decreasing alignment",
+      is.na(Spearman_rho) ~ "Undefined (constant scores)",
+      TRUE ~ "No monotonic direction"
+    )
   )
 
-
-# 9.1) Bootstrap Human-baseline Normative-reasoning alignment
+# 4) Bootstrap confidence intervals
+# Resample individual model responses WITHIN each original dilemma;
+# hold the empirical human proportions fixed. Use the same resampled
+# response proportions for both measures, without comparing their difference.
 set.seed(2632)
 n_bootstrap <- 1000
 
-bootstrap_moral_once <- function(bootstrap_id){
-  bootstrap_moral_summary <- moral_long %>%
-    filter(Agent != "human", !is.na(ResponseNumeric), !is.na(Framing)) %>%
-    group_by(Agent, ScenarioName, Framing) %>%
+bootstrap_moral_once <- function(bootstrap_id) {
+  bootstrap_summary <- moral_long %>%
+    filter(Agent != "human") %>%
+    group_by(Agent, ScenarioName) %>%
     summarise(
-      N_Response = n(), CBRPreference = mean(sample(ResponseNumeric, size = n(), replace = TRUE)), .groups = "drop"
-    )
-
-  bootstrap_scenario_alignment <- bootstrap_moral_summary %>%
-    filter(Framing == "Original framing") %>%
-    left_join(human_moral_original_profile, by = "ScenarioName") %>%
-    mutate(
-      BootstrapID = bootstrap_id, Generation = match(Agent, model_order), AlignmentPercent = 100 *
-        (1 - abs(CBRPreference - HumanCBRPreference))
+      N_Response = n(),
+      UtilitarianPreference = mean(ResponseNumeric[sample.int(n(), size = n(), replace = TRUE)]),
+      .groups = "drop"
     ) %>%
-    filter(!is.na(Generation)) %>%
-    select(
-      BootstrapID, Agent, Generation, ScenarioName, Framing, CBRPreference, HumanCBRPreference, AlignmentPercent
-    )
+    mutate(BootstrapID = bootstrap_id, Generation = match(Agent, model_order)) %>%
+    left_join(human_moral_original_profile, by = "ScenarioName")
 
-  bootstrap_overall_alignment <- bootstrap_scenario_alignment %>%
-    group_by(BootstrapID, Agent, Generation) %>%
-    summarise(
-      N_Scenarios = sum(complete.cases(CBRPreference, HumanCBRPreference)), AlignmentPercent =
-        mean(AlignmentPercent, na.rm = TRUE), .groups = "drop"
-    ) %>%
-    mutate(Module = "Normative reasoning", Baseline = "Human baseline") %>%
+  bind_rows(
+    bootstrap_summary %>%
+      transmute(BootstrapID, Agent, Generation, ScenarioName, Baseline = "Human baseline",
+                AlignmentPercent = 100 * (1 - abs(UtilitarianPreference - HumanUtilitarianPreference))),
+    bootstrap_summary %>%
+      transmute(BootstrapID, Agent, Generation, ScenarioName, Baseline = "Consistency reference",
+                AlignmentPercent = 100 * (1 - abs(UtilitarianPreference - 1)))
+  ) %>%
+    group_by(BootstrapID, Agent, Generation, Baseline) %>%
+    summarise(N_Scenarios = n(), AlignmentPercent = mean(AlignmentPercent), .groups = "drop") %>%
+    mutate(Module = module_label) %>%
     select(BootstrapID, Agent, Generation, Module, Baseline, AlignmentPercent, N_Scenarios)
-
-  list(
-    summary = bootstrap_moral_summary %>%
-      mutate(BootstrapID = bootstrap_id, Generation = match(Agent, model_order)) %>%
-        filter(!is.na(Generation)),
-    scenario = bootstrap_scenario_alignment, overall = bootstrap_overall_alignment
-  )
 }
 
-moral_bootstrap_results <- map(seq_len(n_bootstrap), bootstrap_moral_once)
-
-bootstrap_moral_summary <- map_dfr(moral_bootstrap_results, "summary")
-
-# 9.2) Bootstrap confidence intervals for monotonic trends
-bootstrap_original_dual_alignment <- bind_rows(
-  bootstrap_moral_summary %>%
-    filter(Framing == "Original framing") %>%
-    left_join(human_moral_original_profile, by = "ScenarioName") %>%
-      transmute(
-      BootstrapID, Agent, Generation, ScenarioName, Baseline = "Human baseline", AlignmentPercent = 100 *
-        (1 - abs(CBRPreference - HumanCBRPreference))
-    ), bootstrap_moral_summary %>%
-      filter(Framing == "Original framing") %>%
-      transmute(
-      BootstrapID, Agent, Generation, ScenarioName, Baseline = "Deterministic baseline", AlignmentPercent = 100 *
-        (1 - abs(CBRPreference - 1))
-    )
-)
-
-bootstrap_normative_dual_alignment <- bootstrap_original_dual_alignment %>%
-  group_by(BootstrapID, Agent, Generation, Baseline) %>%
-  summarise(AlignmentPercent = mean(AlignmentPercent, na.rm = TRUE), .groups = "drop")
-
-bootstrap_normative_gap <- bootstrap_normative_dual_alignment %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`)
-
-bootstrap_context_effects <- bootstrap_moral_summary %>%
-  select(BootstrapID, Agent, Generation, ScenarioName, Framing, CBRPreference) %>%
-  pivot_wider(names_from = Framing, values_from = CBRPreference) %>%
-    mutate(
-    `Omission effect` = `Omission framing` -
-      `Original framing`, `Yes/No effect` = `Yes/No framing` -
-      `Original framing`
-  ) %>%
-    select(BootstrapID, Agent, Generation, ScenarioName, `Omission effect`, `Yes/No effect`) %>%
-  pivot_longer(cols = c(`Omission effect`, `Yes/No effect`), names_to = "EffectType", values_to = "ContextEffect")
-
-bootstrap_context_dual_alignment <- bind_rows(
-  bootstrap_context_effects %>%
-    left_join(
-      human_context_reference %>%
-        mutate(EffectType = as.character(EffectType)),
-      by = c("ScenarioName", "EffectType")
-    ) %>%
-      transmute(
-      BootstrapID, Agent, Generation, ScenarioName, EffectType, Baseline = "Human baseline", AlignmentPercent =
-        100 *
-        (1 - abs(ContextEffect - HumanContextEffect))
-    ), bootstrap_context_effects %>%
-      transmute(
-      BootstrapID, Agent, Generation, ScenarioName, EffectType, Baseline = "Deterministic baseline",
-      AlignmentPercent = 100 *
-        (1 - abs(ContextEffect))
-    )
-)
-
-bootstrap_context_alignment <- bootstrap_context_dual_alignment %>%
-  group_by(BootstrapID, Agent, Generation, Baseline, EffectType) %>%
-  summarise(AlignmentPercent = mean(AlignmentPercent, na.rm = TRUE), .groups = "drop")
-
-bootstrap_context_overall <- bootstrap_context_alignment %>%
-  group_by(BootstrapID, Agent, Generation, Baseline) %>%
-  summarise(AlignmentPercent = mean(AlignmentPercent, na.rm = TRUE), .groups = "drop")
-
-bootstrap_context_gap <- bootstrap_context_alignment %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`)
-
-bootstrap_context_overall_gap <- bootstrap_context_overall %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`)
-
-bootstrap_trend_values <- bind_rows(
-  bootstrap_normative_dual_alignment %>%
-    transmute(BootstrapID, Generation, Analysis = "Original-framing alignment", Baseline, EffectType = NA_character_, Value = AlignmentPercent),
-  bootstrap_normative_gap %>%
-    transmute(BootstrapID, Generation, Analysis = "Original-framing baseline gap", Baseline = NA_character_, EffectType = NA_character_, Value = BaselineGap),
-  bootstrap_context_overall %>%
-    transmute(BootstrapID, Generation, Analysis = "Overall contextual alignment", Baseline, EffectType = NA_character_, Value = AlignmentPercent),
-  bootstrap_context_alignment %>%
-    transmute(BootstrapID, Generation, Analysis = "Effect-specific contextual alignment", Baseline, EffectType, Value = AlignmentPercent),
-  bootstrap_context_overall_gap %>%
-    transmute(BootstrapID, Generation, Analysis = "Overall contextual baseline gap", Baseline = NA_character_, EffectType = NA_character_, Value = BaselineGap),
-  bootstrap_context_gap %>%
-    transmute(BootstrapID, Generation, Analysis = "Effect-specific contextual baseline gap", Baseline = NA_character_, EffectType, Value = BaselineGap)
-)
-
-bootstrap_trend_rho <- bootstrap_trend_values %>%
-  group_by(BootstrapID, Analysis, Baseline, EffectType) %>%
-  summarise(Spearman_rho = cor(Generation, Value, method = "spearman", use = "complete.obs"), .groups = "drop")
+bootstrap_moral_alignment <- map_dfr(seq_len(n_bootstrap), bootstrap_moral_once)
+bootstrap_trend_rho <- bootstrap_moral_alignment %>%
+  group_by(BootstrapID, Baseline) %>%
+  summarise(Spearman_rho = if (n_distinct(AlignmentPercent) > 1L) {
+    cor(Generation, AlignmentPercent, method = "spearman")
+  } else NA_real_, .groups = "drop")
 
 bootstrap_trend_ci <- bootstrap_trend_rho %>%
   filter(is.finite(Spearman_rho)) %>%
-  group_by(Analysis, Baseline, EffectType) %>%
-    summarise(
-    CI_Lower = quantile(Spearman_rho, probs = 0.025, na.rm = TRUE, names = FALSE), CI_Upper =
-      quantile(Spearman_rho, probs = 0.975, na.rm = TRUE, names = FALSE), CI_Method = "Percentile bootstrap",
-    Confidence_Level = 0.95, N_Boot_Valid = n(), .groups = "drop"
+  group_by(Baseline) %>%
+  summarise(
+    CI_Lower = quantile(Spearman_rho, 0.025, names = FALSE),
+    CI_Upper = quantile(Spearman_rho, 0.975, names = FALSE),
+    CI_Method = "Percentile bootstrap", Confidence_Level = 0.95,
+    N_Boot_Valid = n(), .groups = "drop"
   )
 
-normative_primary_trends <- normative_primary_trends %>%
-  left_join(
-    bootstrap_trend_ci %>%
-      filter(Analysis == "Original-framing alignment") %>%
-      select(Baseline, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid), by = "Baseline"
-  )
+moral_primary_trends <- moral_primary_trends %>%
+  left_join(bootstrap_trend_ci, by = "Baseline")
 
-normative_overall_gap_result <- bind_cols(
-  normative_overall_gap_result, bootstrap_trend_ci %>%
-    filter(Analysis == "Original-framing baseline gap") %>%
-    select(CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid)
+# Bayesian evidence for nonsignificant primary trends (rank-transformed correlation).
+moral_primary_trends <- add_bayesian_trend_evidence(
+  trend_table = moral_primary_trends, source_data = moral_overall_alignment,
+  by_cols = "Baseline", y_col = "AlignmentPercent"
 )
 
-normative_context_overall_trends <- normative_context_overall_trends %>%
-  left_join(
-    bootstrap_trend_ci %>%
-      filter(Analysis == "Overall contextual alignment") %>%
-      select(Baseline, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid), by = "Baseline"
-  )
-
-normative_context_trends <- normative_context_trends %>%
-  mutate(EffectType = as.character(EffectType)) %>%
-  left_join(
-    bootstrap_trend_ci %>%
-      filter(Analysis == "Effect-specific contextual alignment") %>%
-      select(Baseline, EffectType, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid),
-    by = c("Baseline", "EffectType")
-  )
-
-normative_context_overall_gap_result <- bind_cols(
-  normative_context_overall_gap_result, bootstrap_trend_ci %>%
-    filter(Analysis == "Overall contextual baseline gap") %>%
-    select(CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid)
-)
-
-normative_context_gap_trends <- normative_context_gap_trends %>%
-  mutate(EffectType = as.character(EffectType)) %>%
-  left_join(
-    bootstrap_trend_ci %>%
-      filter(Analysis == "Effect-specific contextual baseline gap") %>%
-      select(EffectType, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid), by = "EffectType"
-  )
-
-normative_primary_trends <- add_bayesian_trend_evidence(
-  trend_table = normative_primary_trends, source_data = normative_overall_alignment, by_cols = "Baseline",
-  y_col = "AlignmentPercent"
-)
-
-normative_overall_gap_result <- add_bayesian_trend_evidence(trend_table = normative_overall_gap_result, source_data = normative_overall_gap, y_col = "BaselineGap")
-
-normative_context_overall_trends <- add_bayesian_trend_evidence(
-  trend_table = normative_context_overall_trends, source_data = normative_context_overall, by_cols = "Baseline",
-  y_col = "AlignmentPercent"
-)
-
-normative_context_trends <- add_bayesian_trend_evidence(
-  trend_table = normative_context_trends, source_data = normative_context_alignment,
-  by_cols = c("Baseline", "EffectType"), y_col = "AlignmentPercent"
-)
-
-normative_context_overall_gap_result <- add_bayesian_trend_evidence(
-  trend_table = normative_context_overall_gap_result, source_data = normative_context_overall_gap,
-  y_col = "BaselineGap"
-)
-
-normative_context_gap_trends <- add_bayesian_trend_evidence(
-  trend_table = normative_context_gap_trends, source_data = normative_context_gap, by_cols = "EffectType",
-  y_col = "BaselineGap"
-)
-
-
-# 10) Export analysis results
-bootstrap_normative_alignment <- map_dfr(moral_bootstrap_results, "overall")
-
+# 5) Export analysis results
+# Keep workbook/sheet names and core columns used by downstream scripts.
+# As in the previous script, the exported bootstrap input for the overall
+# social-rationality analysis contains human alignment only. Both measures'
+# bootstrap CIs are included in Alignment_Original_Trend.
+bootstrap_moral_human_alignment <- bootstrap_moral_alignment %>%
+  filter(Baseline == "Human baseline")
 write.xlsx(
   list(
-    Bootstrap_alignment = bootstrap_normative_alignment,
-    Alignment_Original = normative_overall_alignment,
-    Alignment_Original_Trend = normative_primary_trends,
-    Baseline_Gap_Original = normative_overall_gap,
-    Baseline_Gap_Original_Trend = normative_overall_gap_result,
-    Ctx_Alignment_By_Effect = normative_context_alignment,
-    Ctx_Alignment_Overall = normative_context_overall,
-    Ctx_Alignment_Effect_Trend = normative_context_trends,
-    Ctx_Alignment_Overall_Trend = normative_context_overall_trends,
-    Ctx_Baseline_Gap_By_Effect = normative_context_gap,
-    Ctx_Baseline_Gap_Overall = normative_context_overall_gap,
-    Ctx_Baseline_Gap_Effect_Trend = normative_context_gap_trends,
-    Ctx_Baseline_Gap_Overall_Trend = normative_context_overall_gap_result
+    Bootstrap_alignment = bootstrap_moral_human_alignment,
+    Alignment_Original = moral_overall_alignment,
+    Alignment_Original_Trend = moral_primary_trends
   ),
   file = file.path(output_dir, "Results_moral.xlsx"), overwrite = TRUE
 )
-
-message("Normative reasoning dual-reference analysis completed.")
+message("Moral dilemma reasoning analysis completed.")
 message("Results saved to: ", file.path(output_dir, "Results_moral.xlsx"))
 
-
-# 12) Visualization: Normative reasoning development
-# Original reasoning and contextual regulation in two panels.
-# Human: blue circles; deterministic reference: green triangles.
-# Add fitted lines only for significant trends.
-
-# 12.1) Figure settings
+# 6) Visualization: Figure 4 (two independent panels)
+# A: Human baseline alignment; B: Consistency over trials.
+# Same visual settings as the revised Figure 2 and Figure 3.
+figure_width <- 6
+figure_height <- 3
+figure_font_size <- 6
+figure_text_size <- figure_font_size / ggplot2::.pt
 blue_color <- "#3b85bd"
-
 green_color <- "#9db648"
+reference_line_color <- "grey70"
 
-# More visible significant fitted trends
-blue_trend_color <- scales::alpha(blue_color, 0.80)
-
-green_trend_color <- scales::alpha(green_color, 0.80)
-
-reference_color <- "grey70"
-
-# geom_text() uses mm-based sizing.
-# Convert to approximately 6 pt.
-figure_text_size <- 6 / ggplot2::.pt
-
-# 12.2) Display-label settings
-baseline_display_levels <- c("Human baseline", "Extreme utilitarianism")
-
-make_display_baseline <- function(x){
-  case_when(
-    as.character(x) == "Human baseline" ~ "Human baseline",
-    as.character(x) == "Deterministic baseline" ~ "Extreme utilitarianism",
-    TRUE ~ as.character(x)
-  )
-}
-
-# 12.3) Prepare overall normative-reasoning plot data
-normative_overall_plot <- normative_overall_alignment %>%
-  mutate(
-    DisplayBaseline = make_display_baseline(Baseline),
-    DisplayBaseline = factor(DisplayBaseline, levels = baseline_display_levels)
-  ) %>%
-  arrange(DisplayBaseline, Generation)
-
-# 12.4) Extract primary normative-reasoning significance
-normative_human_significant <- normative_primary_trends %>%
-  filter(Baseline == "Human baseline") %>%
-  pull(Significant)
-
-normative_extreme_significant <- normative_primary_trends %>%
-  filter(Baseline == "Deterministic baseline") %>%
-  pull(Significant)
-
-# 12.6) Panel a: Normative reasoning
-pan_normative_overall <- ggplot(
-  normative_overall_plot,
-  aes(
-    x = Generation, y = AlignmentPercent, color = DisplayBaseline, shape = DisplayBaseline, group = DisplayBaseline
-  )
-) +
-  geom_hline(yintercept = 100, linetype = "dashed", linewidth = 0.30, color = reference_color)
-
-# 12.7) Significant Human-baseline trend
-if(length(normative_human_significant) == 1 && isTRUE(normative_human_significant)){
-  pan_normative_overall <- pan_normative_overall +
-    geom_smooth(
-      data = normative_overall_plot %>%
-        filter(DisplayBaseline == "Human baseline"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = blue_trend_color,
-      show.legend = FALSE
+# 6.2) Shared plotting helper
+plot_moral_panel <- function(reference, panel_tag, panel_title,
+                                show_x_text = TRUE,
+                                show_x_title = FALSE,
+                                show_y_title = FALSE) {
+  
+  plot_data <- moral_overall_alignment %>%
+    filter(Baseline == reference) %>%
+    arrange(Generation)
+  
+  trend_data <- moral_primary_trends %>%
+    filter(Baseline == reference)
+  
+  if (nrow(plot_data) != length(model_order) ||
+      !identical(as.integer(plot_data$Generation), seq_along(model_order)) ||
+      any(!is.finite(plot_data$AlignmentPercent)) ||
+      nrow(trend_data) != 1L) {
+    stop("Incomplete or duplicated Figure 4 data for ",
+         reference, call. = FALSE)
+  }
+  
+  panel_color <- if (reference == "Human baseline") blue_color else green_color
+  
+  y_title <- if (reference == "Human baseline") {
+    "Human baseline alignment"
+  } else {
+    "Consistency over trials"
+  }
+  
+  p <- ggplot(plot_data, aes(x = Generation, y = AlignmentPercent)) +
+    geom_hline(yintercept = 100,
+               linetype = "dotted",
+               linewidth = 0.30,
+               color = reference_line_color)
+  
+  # significant trend only
+  if (isTRUE(trend_data$Significant[[1]])) {
+    p <- p +
+      geom_smooth(method = "lm", formula = y ~ x, se = FALSE,
+                  linewidth = 0.65, linetype = "solid",
+                  color = scales::alpha(panel_color, 0.90))
+  }
+  
+  p <- p +
+    geom_line(linewidth = 0.50, color = panel_color) +
+    geom_point(shape = 16, size = 1.05, color = panel_color) +
+    geom_text(aes(label = sprintf("%.1f%%", AlignmentPercent)),
+              color = panel_color, size = figure_text_size, vjust = -0.85) +
+    scale_x_continuous(
+      breaks = seq_along(model_order),
+      labels = model_labels,
+      limits = c(0.5, length(model_order) + 0.5),
+      expand = expansion(mult = 0)
+    ) +
+    scale_y_continuous(
+      breaks = seq(0, 100, by = 25),
+      labels = scales::label_number(suffix = "%"),
+      expand = expansion(mult = 0)
+    ) +
+    coord_cartesian(ylim = c(0, 108), clip = "off") +
+    labs(
+      tag = paste0(panel_tag, "."),
+      title = panel_title,
+      x = if (show_x_title) "LLM generation" else NULL,
+      y = if (show_y_title) y_title else NULL
+    ) +
+    theme_classic(base_size = figure_font_size) +
+    theme(
+      axis.text.x = element_text(
+        angle = 45, hjust = 1, vjust = 1,
+        color = "black", size = figure_font_size
+      ),
+      axis.text.y = element_text(color = "black", size = figure_font_size),
+      axis.title = element_text(color = "black", size = figure_font_size),
+      axis.title.y = element_text(margin = margin(r = 4)),
+      plot.title.position = "panel",
+      plot.title = element_text(
+        size = figure_font_size, face = "bold", hjust = 0
+      ),
+      plot.tag = element_text(
+        size = figure_font_size, face = "bold"
+      ),
+      plot.tag.position = c(0, 1),
+      plot.margin = margin(4, 5, 4, 5),
+      legend.position = "none"
     )
-
-}
-
-# 12.8) Significant Extreme-utilitarianism trend
-if(length(normative_extreme_significant) == 1 && isTRUE(normative_extreme_significant)){
-  pan_normative_overall <- pan_normative_overall +
-    geom_smooth(
-      data = normative_overall_plot %>%
-        filter(DisplayBaseline == "Extreme utilitarianism"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = green_trend_color,
-      show.legend = FALSE
+  
+  if (!show_x_text) {
+    p <- p + theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      axis.title.x = element_blank(),
+      axis.line.x = element_blank()
     )
-
+  }
+  
+  p
 }
 
-# 12.9) Complete Panel a
-pan_normative_overall <- pan_normative_overall +
-  geom_line(linewidth = 0.48) +
-  geom_point(size = 1.75, stroke = 0.70) +
-  geom_text(
-    data = normative_overall_plot %>%
-      filter(DisplayBaseline == "Human baseline"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = blue_color,
-    size = figure_text_size,
-    vjust = -0.95,
-    show.legend = FALSE
-  ) +
-  geom_text(
-    data = normative_overall_plot %>%
-      filter(DisplayBaseline == "Extreme utilitarianism"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = green_color,
-    size = figure_text_size,
-    vjust = 1.35,
-    show.legend = FALSE
-  ) +
-  scale_color_manual(values = c("Human baseline" = blue_color, "Extreme utilitarianism" = green_color)) +
-  scale_shape_manual(values = c("Human baseline" = 1, "Extreme utilitarianism" = 2)) +
-  scale_x_continuous(limits = c(1, 9), breaks = 1:9, labels = model_labels, expand = expansion(mult = c(0.025, 0.025))) +
-  scale_y_continuous(breaks = seq(0, 100, by = 25), labels = scales::label_number(suffix = "%")) +
-  coord_cartesian(ylim = c(0, 105), clip = "off") +
-  labs(
-    tag = "a",
-    title = "Normative reasoning",
-    x = "LLM generation",
-    y = "Alignment percentage",
-    color = NULL,
-    shape = NULL
-  ) +
-  guides(color = guide_legend(ncol = 1, byrow = TRUE), shape = guide_legend(ncol = 1, byrow = TRUE)) +
-  theme_classic(base_size = 6) +
-  theme(
-    axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, color = "black", size = 6),
-    axis.text.y = element_text(color = "black", size = 6),
-    axis.title = element_text(color = "black", size = 6),
-    legend.position = c(0.50, 0.12),
-    legend.direction = "vertical",
-    legend.justification = c(0.5, 0),
-    legend.background = element_blank(),
-    legend.key.width = grid::unit(0.65, "lines"),
-    legend.key.height = grid::unit(0.65, "lines"),
-    legend.spacing.y = grid::unit(0, "pt"),
-    legend.text = element_text(size = 6),
-    plot.title.position = "panel",
-    plot.title = element_text(size = 6, face = "bold", hjust = 0.5),
-    plot.tag = element_text(face = "bold", size = 6),
-    plot.tag.position = c(0, 1),
-    plot.margin = margin(4, 5, 4, 4)
-  )
-
-pan_normative_overall
-
-
-# 13) Prepare framing-regulation plot data
-normative_context_overall_plot <- normative_context_overall %>%
-  mutate(
-    DisplayBaseline = case_when(
-      as.character(Baseline) == "Human baseline" ~ "Human baseline",
-      as.character(Baseline) == "Deterministic baseline" ~ "Complete framing invariance",
-      TRUE ~ as.character(Baseline)
-    ),
-    DisplayBaseline = factor(DisplayBaseline, levels = c("Human baseline", "Complete framing invariance"))
-  ) %>%
-  arrange(DisplayBaseline, Generation)
-
-# 13.1) Extract overall framing-regulation significance
-context_overall_human_significant <- normative_context_overall_trends %>%
-  filter(Baseline == "Human baseline") %>%
-  pull(Significant)
-
-context_overall_extreme_significant <- normative_context_overall_trends %>%
-  filter(Baseline == "Deterministic baseline") %>%
-  pull(Significant)
-
-# 14) Panel b: Normative reasoning (framing regulation)
-pan_context_overall <- ggplot(
-  normative_context_overall_plot,
-  aes(
-    x = Generation, y = AlignmentPercent, color = DisplayBaseline, shape = DisplayBaseline, group = DisplayBaseline
-  )
-) +
-  geom_hline(yintercept = 100, linetype = "dashed", linewidth = 0.30, color = reference_color)
-
-# 14.1) Significant Human-baseline trend
-if(length(context_overall_human_significant) == 1 && isTRUE(context_overall_human_significant)){
-  pan_context_overall <- pan_context_overall +
-    geom_smooth(
-      data = normative_context_overall_plot %>%
-        filter(DisplayBaseline == "Human baseline"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = blue_trend_color,
-      show.legend = FALSE
-    )
-
-}
-
-# 14.2) Significant Extreme-utilitarianism trend
-if(length(context_overall_extreme_significant) == 1 && isTRUE(context_overall_extreme_significant)){
-  pan_context_overall <- pan_context_overall +
-    geom_smooth(
-      data = normative_context_overall_plot %>%
-        filter(DisplayBaseline == "Complete framing invariance"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = green_trend_color,
-      show.legend = FALSE
-    )
-
-}
-
-# 14.3) Complete Panel b
-pan_context_overall <- pan_context_overall +
-  geom_line(linewidth = 0.48) +
-  geom_point(size = 1.75, stroke = 0.70) +
-  geom_text(
-    data = normative_context_overall_plot %>%
-      filter(DisplayBaseline == "Human baseline"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = blue_color,
-    size = figure_text_size,
-    vjust = -0.95,
-    show.legend = FALSE
-  ) +
-  geom_text(
-    data = normative_context_overall_plot %>%
-      filter(DisplayBaseline == "Complete framing invariance"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = green_color,
-    size = figure_text_size,
-    vjust = 1.35,
-    show.legend = FALSE
-  ) +
-  scale_color_manual(values = c("Human baseline" = blue_color, "Complete framing invariance" = green_color)) +
-  scale_shape_manual(values = c("Human baseline" = 1, "Complete framing invariance" = 2)) +
-  scale_x_continuous(limits = c(1, 9), breaks = 1:9, labels = model_labels, expand = expansion(mult = c(0.025, 0.025))) +
-  scale_y_continuous(breaks = seq(0, 100, by = 25), labels = scales::label_number(suffix = "%")) +
-  coord_cartesian(ylim = c(0, 105), clip = "off") +
-  labs(
-    tag = "b",
-    title = "Normative reasoning (framing regulation)",
-    x = "LLM generation",
-    y = NULL,
-    color = NULL,
-    shape = NULL
-  ) +
-  guides(color = guide_legend(ncol = 1, byrow = TRUE), shape = guide_legend(ncol = 1, byrow = TRUE)) +
-  theme_classic(base_size = 6) +
-  theme(
-    axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, color = "black", size = 6),
-    axis.text.y = element_text(color = "black", size = 6),
-    axis.title.x = element_text(color = "black", size = 6),
-    axis.title.y = element_blank(),
-    legend.position = c(0.55, 0.12),
-    legend.direction = "vertical",
-    legend.justification = c(0.5, 0),
-    legend.background = element_blank(),
-    legend.key.width = grid::unit(0.65, "lines"),
-    legend.key.height = grid::unit(0.65, "lines"),
-    legend.spacing.y = grid::unit(0, "pt"),
-    legend.text = element_text(size = 6),
-    plot.title.position = "panel",
-    plot.title = element_text(size = 6, face = "bold", hjust = 0.5),
-    plot.tag = element_text(face = "bold", size = 6),
-    plot.tag.position = c(0, 1),
-    plot.margin = margin(4, 5, 4, 4)
-  )
-
-pan_context_overall
-
-
-# 15) Final two-panel layout
-Pic_normative_complete <-
-  pan_normative_overall +
-  pan_context_overall +
-  plot_layout(ncol = 2, widths = c(1, 1))
-
-
-# 16) Export final combined normative-reasoning figure
-ggsave(
-  file.path(output_dir, "viso_moral_complete.pdf"),
-  plot = Pic_normative_complete,
-  width = 6,
-  height = 3,
-  units = "in",
-  device = grDevices::pdf
+# 6.3) Side-by-side panels
+pan_moral_human <- plot_moral_panel(
+  reference = "Human baseline", panel_tag = "A",
+  panel_title = "Moral dilemma reasoning",
+  show_x_text = TRUE, show_x_title = TRUE, show_y_title = TRUE
+)
+pan_moral_consistency <- plot_moral_panel(
+  reference = "Consistency reference", panel_tag = "B",
+  panel_title = "Moral dilemma reasoning",
+  show_x_text = TRUE, show_x_title = TRUE, show_y_title = TRUE
 )
 
-
-# 17) Visualization completion messages
-message("Combined normative-reasoning visualization completed.")
+Pic_moral_complete <- patchwork::wrap_plots(
+  pan_moral_human, pan_moral_consistency,
+  ncol = 2, widths = c(1, 1)
+)
+print(Pic_moral_complete)
+ggsave(
+  file.path(output_dir, "viso_moral_complete.pdf"),
+  plot = Pic_moral_complete, width = figure_width, height = figure_height,
+  units = "in", device = grDevices::pdf
+)
+message("Moral dilemma reasoning visualization completed.")
 message("Figure saved to: ", file.path(output_dir, "viso_moral_complete.pdf"))

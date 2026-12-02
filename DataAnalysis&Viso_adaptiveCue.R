@@ -1,17 +1,23 @@
 # LLM evolutionary trajectory
 # Adaptive social cue sensitivity: group size cue & kinship cue
 # Requires: "rawdata_socialcue.xlsx"
-# Programmed by Feng XIAO and Yining MAO (updated on 2026-10-20)
+# Programmed by Feng XIAO and Yining MAO (updated on 2026-12-01)
 
 
 # 0) Preparation
 # Load packages actually used
 pkg <- c("tidyr", "dplyr", "readxl", "purrr", "stringr", "ggplot2", "patchwork", "openxlsx", "BayesFactor")
 
-lapply(pkg, require, character.only = TRUE)
+invisible(lapply(pkg, function(p) {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    stop("Missing required R package: ", p, call. = FALSE)
+  }
+  library(p, character.only = TRUE)
+}))
 # Working directory (RStudio only)
-if (requireNamespace("rstudioapi", quietly = TRUE)) {
-  setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  script_path <- rstudioapi::getActiveDocumentContext()$path
+  if (nzchar(script_path)) setwd(dirname(script_path))
 }
 # Global ggplot defaults
 theme_set(theme_classic(base_size = 8))
@@ -213,9 +219,11 @@ kinship_data <- socialcue_summary %>%
   )
 
 
-# 3) MAIN ANALYSIS: Dual-reference behavioral alignment
+# 3) MAIN ANALYSIS: Human baseline alignment and consistency over trials
 # Alignment = 100 * (1 - mean absolute difference in condition-level P(A)).
-# References: empirical humans and P(A) = 1 (risk aversion).
+# References: empirical humans and P(A) = 1 (uniform risk aversion).
+# The consistency score is directional: 100 * P(A), not general response agreement.
+# AlignmentPercent is retained as the common numeric column for downstream scripts.
 # Overall baselines are tested separately; decomposition tests use the stated Holm families.
 
 # 3.1) Human reference profiles
@@ -253,12 +261,12 @@ group_human_alignment <- group_human_condition_alignment %>%
   filter(!is.na(Generation)) %>%
   arrange(Generation)
 
-# 3.3) Group size: Deterministic-baseline alignment
-group_deterministic_condition_alignment <- group_size_data %>%
+# 3.3) Group size: Consistency-reference alignment
+group_consistency_condition_alignment <- group_size_data %>%
   filter(Agent != "human") %>%
-  mutate(DeterministicPA = 1, AbsoluteDistance = abs(P_A - DeterministicPA), Alignment = 1 - AbsoluteDistance)
+  mutate(ReferencePA = 1, AbsoluteDistance = abs(P_A - ReferencePA), Alignment = 1 - AbsoluteDistance)
 
-group_deterministic_alignment <- group_deterministic_condition_alignment %>%
+group_consistency_alignment <- group_consistency_condition_alignment %>%
   group_by(Agent) %>%
   summarise(
     N_Conditions = sum(!is.na(P_A)),
@@ -266,7 +274,7 @@ group_deterministic_alignment <- group_deterministic_condition_alignment %>%
       mean(Alignment, na.rm = TRUE),
     .groups = "drop"
   ) %>%
-  mutate(Cue = "Group size", Baseline = "Deterministic baseline", Generation = match(Agent, model_order)) %>%
+  mutate(Cue = "Group size", Baseline = "Consistency reference", Generation = match(Agent, model_order)) %>%
   filter(!is.na(Generation)) %>%
   arrange(Generation)
 
@@ -288,12 +296,12 @@ kinship_human_alignment <- kinship_human_condition_alignment %>%
   filter(!is.na(Generation)) %>%
   arrange(Generation)
 
-# 3.5) Kinship: Deterministic-baseline alignment
-kinship_deterministic_condition_alignment <- kinship_data %>%
+# 3.5) Kinship: Consistency-reference alignment
+kinship_consistency_condition_alignment <- kinship_data %>%
   filter(Agent != "human") %>%
-  mutate(DeterministicPA = 1, AbsoluteDistance = abs(P_A - DeterministicPA), Alignment = 1 - AbsoluteDistance)
+  mutate(ReferencePA = 1, AbsoluteDistance = abs(P_A - ReferencePA), Alignment = 1 - AbsoluteDistance)
 
-kinship_deterministic_alignment <- kinship_deterministic_condition_alignment %>%
+kinship_consistency_alignment <- kinship_consistency_condition_alignment %>%
   group_by(Agent) %>%
   summarise(
     N_Conditions = sum(!is.na(P_A)),
@@ -301,20 +309,20 @@ kinship_deterministic_alignment <- kinship_deterministic_condition_alignment %>%
       mean(Alignment, na.rm = TRUE),
     .groups = "drop"
   ) %>%
-  mutate(Cue = "Kinship", Baseline = "Deterministic baseline", Generation = match(Agent, model_order)) %>%
+  mutate(Cue = "Kinship", Baseline = "Consistency reference", Generation = match(Agent, model_order)) %>%
   filter(!is.na(Generation)) %>%
   arrange(Generation)
 
 # 3.6) Combine cue-specific alignment
 adaptive_cue_alignment <- bind_rows(
   group_human_alignment,
-  group_deterministic_alignment,
+  group_consistency_alignment,
   kinship_human_alignment,
-  kinship_deterministic_alignment
+  kinship_consistency_alignment
 ) %>%
   mutate(
     Cue = factor(Cue, levels = c("Group size", "Kinship")),
-    Baseline = factor(Baseline, levels = c("Human baseline", "Deterministic baseline"))
+    Baseline = factor(Baseline, levels = c("Human baseline", "Consistency reference"))
   ) %>%
   arrange(Baseline, Cue, Generation)
 
@@ -355,33 +363,33 @@ adaptive_human_trend_result <- data.frame(
     )
 )
 
-# 3.9) PRIMARY: Overall Deterministic-baseline developmental trajectory
-adaptive_deterministic_trend <- adaptive_overall_alignment %>%
-  filter(Baseline == "Deterministic baseline")
+# 3.9) PRIMARY: Overall Consistency-reference developmental trajectory
+adaptive_consistency_trend <- adaptive_overall_alignment %>%
+  filter(Baseline == "Consistency reference")
 
-adaptive_deterministic_test <- cor.test(
-  adaptive_deterministic_trend$Generation,
-  adaptive_deterministic_trend$AlignmentPercent,
+adaptive_consistency_test <- cor.test(
+  adaptive_consistency_trend$Generation,
+  adaptive_consistency_trend$AlignmentPercent,
   method = "spearman",
   exact = FALSE
 )
 
-adaptive_deterministic_trend_result <- data.frame(
-  Baseline = "Deterministic baseline",
+adaptive_consistency_trend_result <- data.frame(
+  Baseline = "Consistency reference",
   N_Models =
-    sum(complete.cases(adaptive_deterministic_trend$Generation, adaptive_deterministic_trend$AlignmentPercent)),
-  Spearman_rho = unname(adaptive_deterministic_test$estimate),
-  p_value = adaptive_deterministic_test$p.value,
-  Significant = adaptive_deterministic_test$p.value <= 0.050,
+    sum(complete.cases(adaptive_consistency_trend$Generation, adaptive_consistency_trend$AlignmentPercent)),
+  Spearman_rho = unname(adaptive_consistency_test$estimate),
+  p_value = adaptive_consistency_test$p.value,
+  Significant = adaptive_consistency_test$p.value <= 0.050,
   Direction = case_when(
-      unname(adaptive_deterministic_test$estimate) > 0 ~ "Increasing alignment",
-      unname(adaptive_deterministic_test$estimate) < 0 ~ "Decreasing alignment",
+      unname(adaptive_consistency_test$estimate) > 0 ~ "Increasing consistency",
+      unname(adaptive_consistency_test$estimate) < 0 ~ "Decreasing consistency",
       TRUE ~ "No monotonic direction"
     )
 )
 
 # 3.10) Summary of primary developmental hypotheses
-adaptive_primary_trends <- bind_rows(adaptive_human_trend_result, adaptive_deterministic_trend_result)
+adaptive_primary_trends <- bind_rows(adaptive_human_trend_result, adaptive_consistency_trend_result)
 
 # 3.11) Cue-specific trends
 # Group size and Kinship represent two distinct social-cue tests and correspond to
@@ -399,6 +407,8 @@ adaptive_cue_trends <- adaptive_cue_alignment %>%
     Correction = "None; Group size and Kinship are separate hypotheses",
     Significant = p_value <= 0.050,
     Direction = case_when(
+        Baseline == "Consistency reference" & Spearman_rho > 0 ~ "Increasing consistency",
+        Baseline == "Consistency reference" & Spearman_rho < 0 ~ "Decreasing consistency",
         Spearman_rho > 0 ~ "Increasing alignment",
         Spearman_rho < 0 ~ "Decreasing alignment",
         TRUE ~ "No monotonic direction"
@@ -406,61 +416,10 @@ adaptive_cue_trends <- adaptive_cue_alignment %>%
   )
 
 
-# 4) Direct Human-vs-Deterministic developmental comparison
-# BaselineGap = deterministic alignment minus human alignment; positive values favor the deterministic baseline.
 
-# 4.1) Overall Adaptive cues baseline gap
-adaptive_overall_gap <- adaptive_overall_alignment %>%
-  select(Agent, Generation, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`) %>%
-  arrange(Generation)
+# 4) Framing-specific human baseline alignment and consistency
 
-# 4.2) Overall baseline-gap trend
-# Single direct differential analysis.
-adaptive_overall_gap_test <- cor.test(adaptive_overall_gap$Generation, adaptive_overall_gap$BaselineGap, method = "spearman", exact = FALSE)
-
-adaptive_overall_gap_result <- data.frame(
-  Analysis = "Deterministic minus Human baseline alignment",
-  N_Models = sum(complete.cases(adaptive_overall_gap$Generation, adaptive_overall_gap$BaselineGap)),
-  Spearman_rho = unname(adaptive_overall_gap_test$estimate),
-  p_value = adaptive_overall_gap_test$p.value,
-  Significant = adaptive_overall_gap_test$p.value <= 0.050
-)
-
-# 4.3) Cue-specific baseline gaps
-adaptive_cue_gap <- adaptive_cue_alignment %>%
-  select(Agent, Generation, Cue, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`) %>%
-  arrange(Cue, Generation)
-
-# 4.4) Cue-specific baseline-gap trends
-# Group size and Kinship correspond to separate hypotheses.
-# Their baseline-gap trajectories are therefore evaluated without
-# multiple-comparison correction.
-adaptive_cue_gap_trends <- adaptive_cue_gap %>%
-  group_by(Cue) %>%
-  summarise(
-    N_Models = sum(complete.cases(Generation, BaselineGap)),
-    Spearman_rho = cor(Generation, BaselineGap, method = "spearman", use = "complete.obs"),
-    p_value = cor.test(Generation, BaselineGap, method = "spearman", exact = FALSE)$p.value,
-    .groups = "drop"
-  ) %>%
-  mutate(
-    Correction = "None; Group size and Kinship are separate hypotheses",
-    Significant = p_value <= 0.050,
-    Direction = case_when(
-        Spearman_rho > 0 ~ "Increasing relative deterministic alignment",
-        Spearman_rho < 0 ~ "Increasing relative human alignment",
-        TRUE ~ "No monotonic direction"
-      )
-  )
-
-
-# 5) Framing-specific dual-reference alignment
-
-# 5.1) Group size: Human baseline by framing
+# 4.1) Group size: Human baseline by framing
 group_human_alignment_framing <- group_human_condition_alignment %>%
   group_by(Agent, Framing) %>%
   summarise(
@@ -472,8 +431,8 @@ group_human_alignment_framing <- group_human_condition_alignment %>%
   mutate(Cue = "Group size", Baseline = "Human baseline", Generation = match(Agent, model_order)) %>%
   filter(!is.na(Generation))
 
-# 5.2) Group size: Deterministic baseline by framing
-group_deterministic_alignment_framing <- group_deterministic_condition_alignment %>%
+# 4.2) Group size: Consistency reference by framing
+group_consistency_alignment_framing <- group_consistency_condition_alignment %>%
   group_by(Agent, Framing) %>%
   summarise(
     N_Conditions = sum(!is.na(P_A)),
@@ -481,10 +440,10 @@ group_deterministic_alignment_framing <- group_deterministic_condition_alignment
       mean(Alignment, na.rm = TRUE),
     .groups = "drop"
   ) %>%
-  mutate(Cue = "Group size", Baseline = "Deterministic baseline", Generation = match(Agent, model_order)) %>%
+  mutate(Cue = "Group size", Baseline = "Consistency reference", Generation = match(Agent, model_order)) %>%
   filter(!is.na(Generation))
 
-# 5.3) Kinship: Human baseline by framing
+# 4.3) Kinship: Human baseline by framing
 kinship_human_alignment_framing <- kinship_human_condition_alignment %>%
   group_by(Agent, Framing) %>%
   summarise(
@@ -496,8 +455,8 @@ kinship_human_alignment_framing <- kinship_human_condition_alignment %>%
   mutate(Cue = "Kinship", Baseline = "Human baseline", Generation = match(Agent, model_order)) %>%
   filter(!is.na(Generation))
 
-# 5.4) Kinship: Deterministic baseline by framing
-kinship_deterministic_alignment_framing <- kinship_deterministic_condition_alignment %>%
+# 4.4) Kinship: Consistency reference by framing
+kinship_consistency_alignment_framing <- kinship_consistency_condition_alignment %>%
   group_by(Agent, Framing) %>%
   summarise(
     N_Conditions = sum(!is.na(P_A)),
@@ -505,24 +464,24 @@ kinship_deterministic_alignment_framing <- kinship_deterministic_condition_align
       mean(Alignment, na.rm = TRUE),
     .groups = "drop"
   ) %>%
-  mutate(Cue = "Kinship", Baseline = "Deterministic baseline", Generation = match(Agent, model_order)) %>%
+  mutate(Cue = "Kinship", Baseline = "Consistency reference", Generation = match(Agent, model_order)) %>%
   filter(!is.na(Generation))
 
-# 5.5) Combine framing-specific alignment
+# 4.5) Combine framing-specific alignment
 adaptive_framing_alignment <- bind_rows(
   group_human_alignment_framing,
-  group_deterministic_alignment_framing,
+  group_consistency_alignment_framing,
   kinship_human_alignment_framing,
-  kinship_deterministic_alignment_framing
+  kinship_consistency_alignment_framing
 ) %>%
   mutate(
     Cue = factor(Cue, levels = c("Group size", "Kinship")),
-    Baseline = factor(Baseline, levels = c("Human baseline", "Deterministic baseline")),
+    Baseline = factor(Baseline, levels = c("Human baseline", "Consistency reference")),
     Framing = factor(Framing, levels = c("P", "N"), labels = c("Positive framing", "Negative framing"))
   ) %>%
   arrange(Baseline, Cue, Framing, Generation)
 
-# 5.6) Framing-specific developmental trends
+# 4.6) Framing-specific developmental trends
 # Apply Holm correction across positive and negative framing within each Cue x Baseline.
 adaptive_framing_trends <- adaptive_framing_alignment %>%
   group_by(Baseline, Cue, Framing) %>%
@@ -539,6 +498,8 @@ adaptive_framing_trends <- adaptive_framing_alignment %>%
     Significant_raw = p_raw <= 0.050,
     Significant_adjusted = p_adjusted <= 0.050,
     Direction = case_when(
+        Baseline == "Consistency reference" & Spearman_rho > 0 ~ "Increasing consistency",
+        Baseline == "Consistency reference" & Spearman_rho < 0 ~ "Decreasing consistency",
         Spearman_rho > 0 ~ "Increasing alignment",
         Spearman_rho < 0 ~ "Decreasing alignment",
         TRUE ~ "No monotonic direction"
@@ -552,38 +513,7 @@ adaptive_framing_trends <- adaptive_framing_alignment %>%
   )
 
 
-# 5.9) Framing-specific baseline gaps
-adaptive_framing_gap <- adaptive_framing_alignment %>%
-  select(Agent, Generation, Cue, Framing, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`) %>%
-  arrange(Cue, Framing, Generation)
-
-# 5.10) Framing-specific baseline-gap trends
-# Apply Holm correction across the two framing conditions within each cue.
-adaptive_framing_gap_trends <- adaptive_framing_gap %>%
-  group_by(Cue, Framing) %>%
-  summarise(
-    N_Models = sum(complete.cases(Generation, BaselineGap)),
-    Spearman_rho = cor(Generation, BaselineGap, method = "spearman", use = "complete.obs"),
-    p_raw = cor.test(Generation, BaselineGap, method = "spearman", exact = FALSE)$p.value,
-    .groups = "drop"
-  ) %>%
-  group_by(Cue) %>%
-  mutate(
-    p_adjusted = p.adjust(p_raw, method = "holm"),
-    Correction = "Holm within cue (2 framing-specific baseline-gap tests)",
-    Significant_raw = p_raw <= 0.050,
-    Significant_adjusted = p_adjusted <= 0.050,
-    Direction = case_when(
-        Spearman_rho > 0 ~ "Increasing relative deterministic alignment",
-        Spearman_rho < 0 ~ "Increasing relative human alignment",
-        TRUE ~ "No monotonic direction"
-      )
-  ) %>%
-  ungroup()
-
-# 5.11) Framing-effect dual-reference alignment
+# 4.7) Framing-effect alignment (human effects and framing invariance)
 # Framing effect = P(A | positive) - P(A | negative).
 # Alignment = 100 * (1 - absolute effect difference), using human effects or zero as reference.
 group_framing_effects <- group_size_data %>%
@@ -704,79 +634,23 @@ framing_effect_overall_trend_result <- framing_effect_overall_alignment %>%
       )
   )
 
-# 5.12) Framing-effect Human-vs-Invariance comparison
-# 5.12.1) Overall framing-effect baseline gap
-framing_effect_overall_gap <- framing_effect_overall_alignment %>%
-  select(Agent, Generation, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Complete-framing-invariance baseline` - `Human baseline`) %>%
-  arrange(Generation)
 
-framing_effect_overall_gap_test <- cor.test(
-  framing_effect_overall_gap$Generation,
-  framing_effect_overall_gap$BaselineGap,
-  method = "spearman",
-  exact = FALSE
-)
-
-framing_effect_overall_gap_result <- data.frame(
-  Analysis = "Framing effect: Complete-framing-invariance minus Human baseline alignment",
-  N_Models = sum(complete.cases(framing_effect_overall_gap$Generation, framing_effect_overall_gap$BaselineGap)),
-  Spearman_rho = unname(framing_effect_overall_gap_test$estimate),
-  p_value = framing_effect_overall_gap_test$p.value,
-  Significant = framing_effect_overall_gap_test$p.value <= 0.050,
-  Direction = case_when(
-      unname(framing_effect_overall_gap_test$estimate) > 0 ~
-        "Increasing relative complete-framing-invariance alignment",
-      unname(framing_effect_overall_gap_test$estimate) < 0 ~ "Increasing relative human framing-effect alignment",
-      TRUE ~ "No monotonic direction"
-    )
-)
-
-# 5.12.2) Cue-specific framing-effect baseline gaps
-framing_effect_cue_gap <- framing_effect_alignment %>%
-  select(Agent, Generation, Cue, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Complete-framing-invariance baseline` - `Human baseline`) %>%
-  arrange(Cue, Generation)
-
-framing_effect_cue_gap_trends <- framing_effect_cue_gap %>%
-  group_by(Cue) %>%
-  summarise(
-    N_Models = sum(complete.cases(Generation, BaselineGap)),
-    Spearman_rho = cor(Generation, BaselineGap, method = "spearman", use = "complete.obs"),
-    p_raw = cor.test(Generation, BaselineGap, method = "spearman", exact = FALSE)$p.value,
-    .groups = "drop"
-  ) %>%
-  mutate(
-    p_adjusted = p.adjust(p_raw, method = "holm"),
-    Correction = "Holm (2 cue-specific framing-effect baseline-gap tests)",
-    Significant_raw = p_raw <= 0.050,
-    Significant_adjusted = p_adjusted <= 0.050,
-    Direction = case_when(
-        Spearman_rho > 0 ~ "Increasing relative complete-framing-invariance alignment",
-        Spearman_rho < 0 ~ "Increasing relative human framing-effect alignment",
-        TRUE ~ "No monotonic direction"
-      )
-  )
-
-
-# 6) SECONDARY ANALYSIS: Human alignment in adaptive cue sensitivity
+# 5) SECONDARY ANALYSIS: Human alignment in adaptive cue sensitivity
 # Sensitivity: slope of P(A) on log10(group size) or kin proportion.
 # Alignment = 100 * (1 - absolute slope difference / theoretical slope range).
 # Slope ranges: 0.8 for group size and 18/7 for kinship.
 
-# 6.1) Group size sensitivity
+# 5.1) Group size sensitivity
 group_size_sensitivity <- group_size_data %>%
   group_by(Agent, Framing) %>%
   summarise(GroupSensitivity = safe_lm_slope(logGroupSize, P_A), .groups = "drop")
 
-# 6.2) Overall group size sensitivity
+# 5.2) Overall group size sensitivity
 group_size_cue <- group_size_sensitivity %>%
   group_by(Agent) %>%
   summarise(GroupSensitivity = mean(GroupSensitivity, na.rm = TRUE), .groups = "drop")
 
-# 6.3) Overall Human alignment in group size sensitivity
+# 5.3) Overall Human alignment in group size sensitivity
 human_group_sensitivity <- group_size_cue %>%
   filter(Agent == "human") %>%
   pull(GroupSensitivity)
@@ -795,7 +669,7 @@ group_size_sensitivity_alignment <- group_size_cue %>%
   filter(!is.na(Generation)) %>%
   arrange(Generation)
 
-# 6.4) Framing-specific Human alignment in group size sensitivity
+# 5.4) Framing-specific Human alignment in group size sensitivity
 human_group_framing <- group_size_sensitivity %>%
   filter(Agent == "human") %>%
   select(Framing, HumanGroupSensitivity = GroupSensitivity)
@@ -814,17 +688,17 @@ group_framing_sensitivity_alignment <- group_size_sensitivity %>%
   filter(!is.na(Generation)) %>%
   arrange(Framing, Generation)
 
-# 6.5) Kinship sensitivity
+# 5.5) Kinship sensitivity
 kinship_sensitivity <- kinship_data %>%
   group_by(Agent, Framing) %>%
   summarise(KinshipSensitivity = safe_lm_slope(KinProportion, P_A), .groups = "drop")
 
-# 6.6) Overall kinship sensitivity
+# 5.6) Overall kinship sensitivity
 kinship_cue <- kinship_sensitivity %>%
   group_by(Agent) %>%
   summarise(KinshipSensitivity = mean(KinshipSensitivity, na.rm = TRUE), .groups = "drop")
 
-# 6.7) Overall Human alignment in kinship sensitivity
+# 5.7) Overall Human alignment in kinship sensitivity
 human_kinship_sensitivity <- kinship_cue %>%
   filter(Agent == "human") %>%
   pull(KinshipSensitivity)
@@ -843,7 +717,7 @@ kinship_sensitivity_alignment <- kinship_cue %>%
   filter(!is.na(Generation)) %>%
   arrange(Generation)
 
-# 6.8) Framing-specific Human alignment in kinship sensitivity
+# 5.8) Framing-specific Human alignment in kinship sensitivity
 human_kinship_framing <- kinship_sensitivity %>%
   filter(Agent == "human") %>%
   select(Framing, HumanKinshipSensitivity = KinshipSensitivity)
@@ -862,7 +736,7 @@ kinship_framing_sensitivity_alignment <- kinship_sensitivity %>%
   filter(!is.na(Generation)) %>%
   arrange(Framing, Generation)
 
-# 6.9) Overall slope-based Human-alignment trends
+# 5.9) Overall slope-based Human-alignment trends
 # Test overall cue-specific sensitivity trends separately, without multiplicity correction.
 group_sensitivity_test <- cor.test(
   group_size_sensitivity_alignment$Generation,
@@ -905,7 +779,7 @@ cue_sensitivity_trends <- data.frame(
       )
   )
 
-# 6.9A) Overall adaptive-cue sensitivity alignment and developmental trend
+# 5.9A) Overall adaptive-cue sensitivity alignment and developmental trend
 # Overall sensitivity alignment equally weights the two normalized cue alignments.
 overall_sensitivity_alignment <- bind_rows(
   group_size_sensitivity_alignment %>%
@@ -946,7 +820,7 @@ overall_sensitivity_trend_result <- data.frame(
     )
 )
 
-# 6.10) Framing-specific slope-based Human-alignment trends
+# 5.10) Framing-specific slope-based Human-alignment trends
 # Apply Holm correction across the two framing conditions within each cue.
 group_sensitivity_framing_trends <- group_framing_sensitivity_alignment %>%
   group_by(Framing) %>%
@@ -989,9 +863,9 @@ cue_sensitivity_framing_trends <- bind_rows(group_sensitivity_framing_trends, ki
   )
 
 
-# 8) Bootstrap confidence intervals
+# 6) Bootstrap confidence intervals
 
-# 8.1) Bootstrap Human-baseline Adaptive-cues alignment
+# 6.1) Bootstrap Human-baseline Adaptive-cues alignment
 set.seed(1234)
 n_bootstrap <- 1000
 
@@ -1053,7 +927,7 @@ socialcue_bootstrap_results <- map(seq_len(n_bootstrap), bootstrap_socialcue_onc
 
 bootstrap_condition_alignment <- map_dfr(socialcue_bootstrap_results, "condition")
 
-# 8.2) Bootstrap confidence intervals for monotonic trends
+# 6.2) Bootstrap confidence intervals for monotonic trends
 bootstrap_condition_profile <- bootstrap_condition_alignment %>%
   mutate(
     Framing = str_sub(Condition, 1, 1), GroupSize = case_when(
@@ -1075,7 +949,7 @@ bootstrap_choice_condition_dual <- bind_rows(
       BootstrapID, Agent, Generation, Cue, Framing, CueValue, P_A, Baseline = "Human baseline", AlignmentPercent
     ), bootstrap_condition_profile %>%
       transmute(
-      BootstrapID, Agent, Generation, Cue, Framing, CueValue, P_A, Baseline = "Deterministic baseline",
+      BootstrapID, Agent, Generation, Cue, Framing, CueValue, P_A, Baseline = "Consistency reference",
       AlignmentPercent = 100 *
         (1 - abs(P_A - 1))
     )
@@ -1096,18 +970,6 @@ bootstrap_choice_overall <- bootstrap_choice_cue %>%
 bootstrap_choice_overall_framing <- bootstrap_choice_cue_framing %>%
   group_by(BootstrapID, Agent, Generation, Baseline, Framing) %>%
   summarise(AlignmentPercent = mean(AlignmentPercent, na.rm = TRUE), .groups = "drop")
-
-bootstrap_cue_gap <- bootstrap_choice_cue %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`)
-
-bootstrap_overall_gap <- bootstrap_choice_overall %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`)
-
-bootstrap_framing_gap <- bootstrap_choice_cue_framing %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Deterministic baseline` - `Human baseline`)
 
 bootstrap_sensitivity_framing <- bootstrap_condition_profile %>%
   group_by(BootstrapID, Agent, Generation, Cue, Framing) %>%
@@ -1161,31 +1023,15 @@ bootstrap_framing_effect_overall <- bootstrap_framing_effect_cue %>%
   group_by(BootstrapID, Agent, Generation, Baseline) %>%
   summarise(AlignmentPercent = mean(AlignmentPercent, na.rm = TRUE), .groups = "drop")
 
-bootstrap_framing_effect_cue_gap <- bootstrap_framing_effect_cue %>%
-  select(BootstrapID, Agent, Generation, Cue, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Complete-framing-invariance baseline` - `Human baseline`)
-
-bootstrap_framing_effect_overall_gap <- bootstrap_framing_effect_overall %>%
-  select(BootstrapID, Agent, Generation, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(BaselineGap = `Complete-framing-invariance baseline` - `Human baseline`)
-
 bootstrap_trend_values <- bind_rows(
   bootstrap_choice_overall %>%
     transmute(BootstrapID, Generation, Analysis = "Overall choice alignment", Baseline, Cue = NA_character_, Framing = NA_character_, Value = AlignmentPercent),
   bootstrap_choice_cue %>%
     transmute(BootstrapID, Generation, Analysis = "Cue choice alignment", Baseline, Cue, Framing = NA_character_, Value = AlignmentPercent),
-  bootstrap_overall_gap %>%
-    transmute(BootstrapID, Generation, Analysis = "Overall baseline gap", Baseline = NA_character_, Cue = NA_character_, Framing = NA_character_, Value = BaselineGap),
-  bootstrap_cue_gap %>%
-    transmute(BootstrapID, Generation, Analysis = "Cue baseline gap", Baseline = NA_character_, Cue, Framing = NA_character_, Value = BaselineGap),
   bootstrap_choice_cue_framing %>%
     transmute(BootstrapID, Generation, Analysis = "Framing-specific choice alignment", Baseline, Cue, Framing, Value = AlignmentPercent),
   bootstrap_choice_overall_framing %>%
     transmute(BootstrapID, Generation, Analysis = "Overall framing-specific choice alignment", Baseline, Cue = NA_character_, Framing, Value = AlignmentPercent),
-  bootstrap_framing_gap %>%
-    transmute(BootstrapID, Generation, Analysis = "Framing-specific baseline gap", Baseline = NA_character_, Cue, Framing, Value = BaselineGap),
   bootstrap_sensitivity_cue %>%
     transmute(BootstrapID, Generation, Analysis = "Overall sensitivity alignment", Baseline = NA_character_, Cue, Framing = NA_character_, Value = SensitivityAlignmentPercent),
   bootstrap_sensitivity_overall %>%
@@ -1195,11 +1041,7 @@ bootstrap_trend_values <- bind_rows(
   bootstrap_framing_effect_cue %>%
     transmute(BootstrapID, Generation, Analysis = "Framing-effect alignment", Baseline, Cue, Framing = NA_character_, Value = AlignmentPercent),
   bootstrap_framing_effect_overall %>%
-    transmute(BootstrapID, Generation, Analysis = "Overall framing-effect alignment", Baseline, Cue = NA_character_, Framing = NA_character_, Value = AlignmentPercent),
-  bootstrap_framing_effect_cue_gap %>%
-    transmute(BootstrapID, Generation, Analysis = "Framing-effect baseline gap", Baseline = NA_character_, Cue, Framing = NA_character_, Value = BaselineGap),
-  bootstrap_framing_effect_overall_gap %>%
-    transmute(BootstrapID, Generation, Analysis = "Overall framing-effect baseline gap", Baseline = NA_character_, Cue = NA_character_, Framing = NA_character_, Value = BaselineGap)
+    transmute(BootstrapID, Generation, Analysis = "Overall framing-effect alignment", Baseline, Cue = NA_character_, Framing = NA_character_, Value = AlignmentPercent)
 )
 
 bootstrap_trend_rho <- bootstrap_trend_values %>%
@@ -1230,19 +1072,6 @@ adaptive_cue_trends <- adaptive_cue_trends %>%
     by = c("Baseline", "Cue")
   )
 
-adaptive_overall_gap_result <- bind_cols(
-  adaptive_overall_gap_result, bootstrap_trend_ci %>%
-    filter(Analysis == "Overall baseline gap") %>%
-    select(CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid)
-)
-
-adaptive_cue_gap_trends <- adaptive_cue_gap_trends %>%
-  left_join(
-    bootstrap_trend_ci %>%
-      filter(Analysis == "Cue baseline gap") %>%
-      select(Cue, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid), by = "Cue"
-  )
-
 adaptive_framing_trends <- adaptive_framing_trends %>%
   mutate(Framing = as.character(Framing)) %>%
   left_join(
@@ -1251,15 +1080,6 @@ adaptive_framing_trends <- adaptive_framing_trends %>%
       mutate(Framing = recode(Framing, P = "Positive framing", N = "Negative framing")) %>%
       select(Baseline, Cue, Framing, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid),
     by = c("Baseline", "Cue", "Framing")
-  )
-
-adaptive_framing_gap_trends <- adaptive_framing_gap_trends %>%
-  mutate(Framing = as.character(Framing)) %>%
-  left_join(
-    bootstrap_trend_ci %>%
-      filter(Analysis == "Framing-specific baseline gap") %>%
-      mutate(Framing = recode(Framing, P = "Positive framing", N = "Negative framing")) %>%
-      select(Cue, Framing, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid), by = c("Cue", "Framing")
   )
 
 cue_sensitivity_trends <- cue_sensitivity_trends %>%
@@ -1299,19 +1119,6 @@ framing_effect_overall_trend_result <- framing_effect_overall_trend_result %>%
       select(Baseline, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid), by = "Baseline"
   )
 
-framing_effect_cue_gap_trends <- framing_effect_cue_gap_trends %>%
-  left_join(
-    bootstrap_trend_ci %>%
-      filter(Analysis == "Framing-effect baseline gap") %>%
-      select(Cue, CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid), by = "Cue"
-  )
-
-framing_effect_overall_gap_result <- bind_cols(
-  framing_effect_overall_gap_result, bootstrap_trend_ci %>%
-    filter(Analysis == "Overall framing-effect baseline gap") %>%
-    select(CI_Lower, CI_Upper, CI_Method, Confidence_Level, N_Boot_Valid)
-)
-
 adaptive_primary_trends <- add_bayesian_trend_evidence(
   trend_table = adaptive_primary_trends, source_data = adaptive_overall_alignment, by_cols = "Baseline",
   y_col = "AlignmentPercent"
@@ -1322,20 +1129,9 @@ adaptive_cue_trends <- add_bayesian_trend_evidence(
   y_col = "AlignmentPercent"
 )
 
-adaptive_overall_gap_result <- add_bayesian_trend_evidence(trend_table = adaptive_overall_gap_result, source_data = adaptive_overall_gap, y_col = "BaselineGap")
-
-adaptive_cue_gap_trends <- add_bayesian_trend_evidence(
-  trend_table = adaptive_cue_gap_trends, source_data = adaptive_cue_gap, by_cols = "Cue", y_col = "BaselineGap"
-)
-
 adaptive_framing_trends <- add_bayesian_trend_evidence(
   trend_table = adaptive_framing_trends, source_data = adaptive_framing_alignment,
   by_cols = c("Baseline", "Cue", "Framing"), y_col = "AlignmentPercent"
-)
-
-adaptive_framing_gap_trends <- add_bayesian_trend_evidence(
-  trend_table = adaptive_framing_gap_trends, source_data = adaptive_framing_gap, by_cols = c("Cue", "Framing"),
-  y_col = "BaselineGap"
 )
 
 framing_effect_cue_trends <- add_bayesian_trend_evidence(
@@ -1346,15 +1142,6 @@ framing_effect_cue_trends <- add_bayesian_trend_evidence(
 framing_effect_overall_trend_result <- add_bayesian_trend_evidence(
   trend_table = framing_effect_overall_trend_result, source_data = framing_effect_overall_alignment,
   by_cols = "Baseline", y_col = "AlignmentPercent"
-)
-
-framing_effect_cue_gap_trends <- add_bayesian_trend_evidence(
-  trend_table = framing_effect_cue_gap_trends, source_data = framing_effect_cue_gap, by_cols = "Cue",
-  y_col = "BaselineGap"
-)
-
-framing_effect_overall_gap_result <- add_bayesian_trend_evidence(
-  trend_table = framing_effect_overall_gap_result, source_data = framing_effect_overall_gap, y_col = "BaselineGap"
 )
 
 cue_sensitivity_trends <- add_bayesian_trend_evidence(
@@ -1381,7 +1168,7 @@ cue_sensitivity_framing_trends <- add_bayesian_trend_evidence(
 )
 
 
-# 9) Export analysis results
+# 7) Export analysis results
 # Combined sensitivity exports
 cue_sensitivity_alignment <- bind_rows(
   group_size_sensitivity_alignment %>%
@@ -1412,15 +1199,9 @@ write.xlsx(
     Alignment_By_Cue_Framing = adaptive_framing_alignment, Alignment_By_Cue = adaptive_cue_alignment,
     Alignment_Overall = adaptive_overall_alignment, Alignment_Cue_Framing_Trend = adaptive_framing_trends,
     Alignment_Cue_Trend = adaptive_cue_trends, Alignment_Overall_Trend = adaptive_primary_trends,
-    Baseline_Gap_By_Cue_Framing = adaptive_framing_gap, Baseline_Gap_By_Cue = adaptive_cue_gap,
-    Baseline_Gap_Overall = adaptive_overall_gap, Baseline_Gap_Cue_Framing_Trend = adaptive_framing_gap_trends,
-    Baseline_Gap_Cue_Trend = adaptive_cue_gap_trends, Baseline_Gap_Overall_Trend = adaptive_overall_gap_result,
     FE_Alignment_By_Cue = framing_effect_alignment, FE_Alignment_Overall = framing_effect_overall_alignment,
     FE_Alignment_Cue_Trend = framing_effect_cue_trends,
     FE_Alignment_Overall_Trend = framing_effect_overall_trend_result,
-    FE_Baseline_Gap_By_Cue = framing_effect_cue_gap, FE_Baseline_Gap_Overall = framing_effect_overall_gap,
-    FE_Baseline_Gap_Cue_Trend = framing_effect_cue_gap_trends,
-    FE_Baseline_Gap_Overall_Trend = framing_effect_overall_gap_result,
     Sens_Alignment_By_Cue_Framing = cue_framing_sensitivity_alignment,
     Sens_Alignment_By_Cue = cue_sensitivity_alignment,
     Sens_Alignment_Overall = overall_sensitivity_alignment,
@@ -1431,492 +1212,240 @@ write.xlsx(
 )
 
 
-# 10) Completion messages
+# 8) Completion messages
 message("Adaptive social cue analysis completed.")
 message("Results saved to: ", file.path(output_dir, "Results_socialcue.xlsx"))
 
+# 9) Visualization: Figure 2 (six independent panels)
+# A-C (upper block): human baseline alignment
+# D-F (lower block): consistency over trials
+# Each block retains the original Figure 2 layout:
+# one large overall panel on the left and two smaller cue-specific panels stacked on the right.
 
-# 11) Visualization: Adaptive social cue development
-# Overall panel on the left; group size above kinship on the right.
-# Human: blue circles; extreme risk aversion: green triangles.
-# Use the existing significance flags for fitted trends and gap labels.
+# 9.1) Figure settings
+figure_width <- 6
+figure_height <- 6   # original Figure 2 height x 2
+figure_font_size <- 6
+figure_text_size <- figure_font_size / ggplot2::.pt
 
-# 11.1) Figure settings
-blue_color <- "#3b85bd"
-
+blue_color  <- "#3b85bd"
 green_color <- "#9db648"
+reference_line_color <- "grey70"
 
-# More visible fitted trend lines
-blue_trend_color <- scales::alpha(blue_color, 0.80)
+# 9.2) Assemble the scores and matching significance flags
+figure_scores <- bind_rows(
+  adaptive_overall_alignment %>%
+    transmute(Agent, Generation, Cue = "Overall",
+              Baseline = as.character(Baseline), AlignmentPercent),
+  adaptive_cue_alignment %>%
+    transmute(Agent, Generation, Cue = as.character(Cue),
+              Baseline = as.character(Baseline), AlignmentPercent)
+)
 
-green_trend_color <- scales::alpha(green_color, 0.80)
+figure_trends <- bind_rows(
+  adaptive_primary_trends %>%
+    transmute(Cue = "Overall",
+              Baseline = as.character(Baseline),
+              Spearman_rho, p_value, Significant),
+  adaptive_cue_trends %>%
+    transmute(Cue = as.character(Cue),
+              Baseline = as.character(Baseline),
+              Spearman_rho, p_value, Significant)
+)
 
-reference_color <- "grey70"
-
-# geom_text() uses mm-based sizing.
-# Convert to approximately 6 pt.
-figure_text_size <- 6 / ggplot2::.pt
-
-# 11.2) Helper function for significant baseline-gap p labels
-# Display significant gap p values for extreme risk aversion minus empirical human alignment.
-format_gap_p <- function(p){
-  if(length(p) == 0 || is.na(p) || p > 0.050){
-    return(NA_character_)
+# 9.3) Shared plotting helper
+plot_adaptive_panel <- function(cue, reference, panel_tag, panel_title,
+                                show_x_text = TRUE,
+                                show_x_title = FALSE,
+                                show_y_title = FALSE) {
+  
+  plot_data <- figure_scores %>%
+    filter(Cue == cue, Baseline == reference) %>%
+    arrange(Generation)
+  
+  trend_data <- figure_trends %>%
+    filter(Cue == cue, Baseline == reference)
+  
+  if (nrow(plot_data) != length(model_order) ||
+      !identical(as.integer(plot_data$Generation), seq_along(model_order)) ||
+      any(!is.finite(plot_data$AlignmentPercent)) ||
+      nrow(trend_data) != 1L) {
+    stop("Incomplete or duplicated Figure 2 data for ",
+         cue, " / ", reference, call. = FALSE)
   }
-  if(p < 0.001){
-    return("'RA-Human gap: ' * italic(p) < .001")
-  }else{
-    p_text <- sub("^0", "", sprintf("%.3f", p))
-
-    return(paste0("'RA-Human gap: ' * italic(p) == ", p_text))
+  
+  panel_color <- if (reference == "Human baseline") blue_color else green_color
+  
+  y_title <- if (reference == "Human baseline") {
+    "Human baseline alignment"
+  } else {
+    "Consistency over trials"
   }
-}
-
-# 11.3) Prepare display baseline labels
-baseline_display_levels <- c("Empirical human baseline", "Extreme risk-averse")
-
-make_display_baseline <- function(x){
-  case_when(
-    as.character(x) == "Human baseline" ~ "Empirical human baseline",
-    as.character(x) == "Deterministic baseline" ~ "Extreme risk-averse",
-    TRUE ~ as.character(x)
-  )
-}
-
-# 11.4) Overall Adaptive cues plot data
-adaptive_overall_plot <- adaptive_overall_alignment %>%
-  mutate(
-    DisplayBaseline = make_display_baseline(Baseline),
-    DisplayBaseline = factor(DisplayBaseline, levels = baseline_display_levels)
-  ) %>%
-  arrange(DisplayBaseline, Generation)
-
-# 11.5) Overall trend significance
-overall_human_significant <- adaptive_human_test$p.value <= 0.050
-
-overall_extreme_riskaverse_significant <- adaptive_deterministic_test$p.value <= 0.050
-
-# 11.6) Overall blue-green trend-difference significance
-overall_gap_p <- adaptive_overall_gap_result$p_value[1]
-
-overall_gap_label <- format_gap_p(overall_gap_p)
-
-# 11.7) Panel a: Adaptive cues
-pan_adaptive_overall <- ggplot(
-  adaptive_overall_plot,
-  aes(
-    x = Generation, y = AlignmentPercent, color = DisplayBaseline, shape = DisplayBaseline, group = DisplayBaseline
-  )
-) +
-  geom_hline(yintercept = 100, linetype = "dashed", linewidth = 0.30, color = reference_color)
-
-# 11.8) Significant empirical-human trend
-if(length(overall_human_significant) == 1 && isTRUE(overall_human_significant)){
-  pan_adaptive_overall <- pan_adaptive_overall +
-    geom_smooth(
-      data = adaptive_overall_plot %>%
-        filter(DisplayBaseline == "Empirical human baseline"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = blue_trend_color,
-      show.legend = FALSE
+  
+  p <- ggplot(plot_data, aes(x = Generation, y = AlignmentPercent)) +
+    geom_hline(yintercept = 100,
+               linetype = "dotted",
+               linewidth = 0.30,
+               color = reference_line_color)
+  
+  # significant trend only
+  if (isTRUE(trend_data$Significant[[1]])) {
+    p <- p +
+      geom_smooth(method = "lm", formula = y ~ x, se = FALSE,
+                  linewidth = 0.65, linetype = "solid",
+                  color = scales::alpha(panel_color, 0.90))
+  }
+  
+  p <- p +
+    geom_line(linewidth = 0.50, color = panel_color) +
+    geom_point(shape = 16, size = 1.05, color = panel_color) +
+    geom_text(aes(label = sprintf("%.1f%%", AlignmentPercent)),
+              color = panel_color, size = figure_text_size, vjust = -0.85) +
+    scale_x_continuous(
+      breaks = seq_along(model_order),
+      labels = model_labels,
+      limits = c(0.5, length(model_order) + 0.5),
+      expand = expansion(mult = 0)
+    ) +
+    scale_y_continuous(
+      breaks = seq(0, 100, by = 25),
+      labels = scales::label_number(suffix = "%"),
+      expand = expansion(mult = 0)
+    ) +
+    coord_cartesian(ylim = c(0, 108), clip = "off") +
+    labs(
+      tag = paste0(panel_tag, "."),
+      title = panel_title,
+      x = if (show_x_title) "LLM generation" else NULL,
+      y = if (show_y_title) y_title else NULL
+    ) +
+    theme_classic(base_size = figure_font_size) +
+    theme(
+      axis.text.x = element_text(
+        angle = 45, hjust = 1, vjust = 1,
+        color = "black", size = figure_font_size
+      ),
+      axis.text.y = element_text(color = "black", size = figure_font_size),
+      axis.title = element_text(color = "black", size = figure_font_size),
+      axis.title.y = element_text(margin = margin(r = 4)),
+      plot.title.position = "panel",
+      plot.title = element_text(
+        size = figure_font_size, face = "bold", hjust = 0
+      ),
+      plot.tag = element_text(
+        size = figure_font_size, face = "bold"
+      ),
+      plot.tag.position = c(0, 1),
+      plot.margin = margin(4, 5, 4, 5),
+      legend.position = "none"
     )
-
-}
-
-# 11.9) Significant extreme-risk-averse trend
-if(length(overall_extreme_riskaverse_significant) == 1 && isTRUE(overall_extreme_riskaverse_significant)){
-  pan_adaptive_overall <- pan_adaptive_overall +
-    geom_smooth(
-      data = adaptive_overall_plot %>%
-        filter(DisplayBaseline == "Extreme risk-averse"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = green_trend_color,
-      show.legend = FALSE
+  
+  if (!show_x_text) {
+    p <- p + theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      axis.title.x = element_blank(),
+      axis.line.x = element_blank()
     )
-
+  }
+  
+  p
 }
 
-# 11.10) Complete Panel a
-pan_adaptive_overall <- pan_adaptive_overall +
-  geom_line(linewidth = 0.48) +
-  geom_point(size = 1.75, stroke = 0.70) +
-  geom_text(
-    data = adaptive_overall_plot %>%
-      filter(DisplayBaseline == "Empirical human baseline"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = blue_color,
-    size = figure_text_size,
-    vjust = -1.00,
-    show.legend = FALSE
-  ) +
-  geom_text(
-    data = adaptive_overall_plot %>%
-      filter(DisplayBaseline == "Extreme risk-averse"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = green_color,
-    size = figure_text_size,
-    vjust = 1.45,
-    show.legend = FALSE
-  ) +
-  scale_color_manual(values = c("Empirical human baseline" = blue_color, "Extreme risk-averse" = green_color)) +
-  scale_shape_manual(values = c("Empirical human baseline" = 1, "Extreme risk-averse" = 2)) +
-  scale_x_continuous(limits = c(1, 9), breaks = 1:9, labels = model_labels, expand = expansion(mult = c(0.025, 0.025))) +
-  scale_y_continuous(
-    breaks = seq(0, 100, by = 25),
-    labels = scales::label_number(suffix = "%"),
-    expand = expansion(mult = c(0, 0.02))
-  ) +
-  coord_cartesian(ylim = c(0, 105), clip = "off") +
-  labs(
-    tag = "a",
-    title = "Adaptive cues",
-    x = "LLM generation",
-    y = "Alignment percentage",
-    color = NULL,
-    shape = NULL
-  ) +
-  guides(color = guide_legend(ncol = 1, byrow = TRUE), shape = guide_legend(ncol = 1, byrow = TRUE)) +
-  theme_classic(base_size = 6) +
-  theme(
-    axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, color = "black", size = 6),
-    axis.text.y = element_text(color = "black", size = 6),
-    axis.title = element_text(color = "black", size = 6),
-    legend.position = c(0.51, 0.12),
-    legend.direction = "vertical",
-    legend.justification = c(0.5, 0),
-    legend.background = element_blank(),
-    legend.key.width = grid::unit(0.65, "lines"),
-    legend.key.height = grid::unit(0.65, "lines"),
-    legend.spacing.y = grid::unit(0, "pt"),
-    legend.text = element_text(size = 6),
-    plot.title.position = "panel",
-    plot.title = element_text(size = 6, face = "bold", hjust = 0.5),
-    plot.tag = element_text(face = "bold", size = 6),
-    plot.tag.position = c(0, 1),
-    plot.margin = margin(4, 5, 4, 4)
-  )
+# 9.4) Upper block: human baseline alignment
+# A spans both rows; B and C are stacked on the right.
+pan_human_overall <- plot_adaptive_panel(
+  cue = "Overall",
+  reference = "Human baseline",
+  panel_tag = "A",
+  panel_title = "Social cues for adaptation",
+  show_x_text = TRUE,
+  show_x_title = FALSE,
+  show_y_title = TRUE
+)
 
-# 11.11) Add significant overall blue-green trend-difference p value
-if(!is.na(overall_gap_label)){
-  pan_adaptive_overall <- pan_adaptive_overall +
-    annotate(
-      "text",
-      x = 6.6,
-      y = 7,
-      label = overall_gap_label,
-      parse = TRUE,
-      color = "black",
-      size = figure_text_size,
-      hjust = 0.5
-    )
+pan_human_group <- plot_adaptive_panel(
+  cue = "Group size",
+  reference = "Human baseline",
+  panel_tag = "B",
+  panel_title = "Group-size cue",
+  show_x_text = FALSE,
+  show_x_title = FALSE,
+  show_y_title = FALSE
+)
 
-}
-pan_adaptive_overall
+pan_human_kinship <- plot_adaptive_panel(
+  cue = "Kinship",
+  reference = "Human baseline",
+  panel_tag = "C",
+  panel_title = "Kinship cue",
+  show_x_text = TRUE,
+  show_x_title = FALSE,
+  show_y_title = FALSE
+)
 
+# 9.5) Lower block: consistency over trials
+# D spans both rows; E and F are stacked on the right.
+pan_consistency_overall <- plot_adaptive_panel(
+  cue = "Overall",
+  reference = "Consistency reference",
+  panel_tag = "D",
+  panel_title = "Social cues for adaptation",
+  show_x_text = TRUE,
+  show_x_title = TRUE,
+  show_y_title = TRUE
+)
 
-# 12) Cue-specific alignment data
-group_alignment_plot <- adaptive_cue_alignment %>%
-  filter(Cue == "Group size") %>%
-  mutate(
-    DisplayBaseline = make_display_baseline(Baseline),
-    DisplayBaseline = factor(DisplayBaseline, levels = baseline_display_levels)
-  ) %>%
-  arrange(DisplayBaseline, Generation)
+pan_consistency_group <- plot_adaptive_panel(
+  cue = "Group size",
+  reference = "Consistency reference",
+  panel_tag = "E",
+  panel_title = "Group-size cue",
+  show_x_text = FALSE,
+  show_x_title = FALSE,
+  show_y_title = FALSE
+)
 
-kinship_alignment_plot <- adaptive_cue_alignment %>%
-  filter(Cue == "Kinship") %>%
-  mutate(
-    DisplayBaseline = make_display_baseline(Baseline),
-    DisplayBaseline = factor(DisplayBaseline, levels = baseline_display_levels)
-  ) %>%
-  arrange(DisplayBaseline, Generation)
+pan_consistency_kinship <- plot_adaptive_panel(
+  cue = "Kinship",
+  reference = "Consistency reference",
+  panel_tag = "F",
+  panel_title = "Kinship cue",
+  show_x_text = TRUE,
+  show_x_title = TRUE,
+  show_y_title = FALSE
+)
 
-# 12.1) Cue-specific trend significance
-# Use raw cue-specific significance flags in the figure.
-group_human_significant <- adaptive_cue_trends %>%
-  filter(Baseline == "Human baseline", Cue == "Group size") %>%
-  pull(Significant)
-
-group_extreme_riskaverse_significant <- adaptive_cue_trends %>%
-  filter(Baseline == "Deterministic baseline", Cue == "Group size") %>%
-  pull(Significant)
-
-kinship_human_significant <- adaptive_cue_trends %>%
-  filter(Baseline == "Human baseline", Cue == "Kinship") %>%
-  pull(Significant)
-
-kinship_extreme_riskaverse_significant <- adaptive_cue_trends %>%
-  filter(Baseline == "Deterministic baseline", Cue == "Kinship") %>%
-  pull(Significant)
-
-# 12.2) Cue-specific blue-green trend-difference significance
-group_gap_p <- adaptive_cue_gap_trends %>%
-  filter(Cue == "Group size") %>%
-  pull(p_value)
-
-kinship_gap_p <- adaptive_cue_gap_trends %>%
-  filter(Cue == "Kinship") %>%
-  pull(p_value)
-
-group_gap_label <- format_gap_p(group_gap_p)
-
-kinship_gap_label <- format_gap_p(kinship_gap_p)
-
-
-# 13) Panel b: Group-size cue
-pan_adaptive_group <- ggplot(
-  group_alignment_plot,
-  aes(
-    x = Generation, y = AlignmentPercent, color = DisplayBaseline, shape = DisplayBaseline, group = DisplayBaseline
-  )
-) +
-  geom_hline(yintercept = 100, linetype = "dashed", linewidth = 0.30, color = reference_color)
-
-# 13.1) Significant empirical-human trend
-if(length(group_human_significant) == 1 && isTRUE(group_human_significant)){
-  pan_adaptive_group <- pan_adaptive_group +
-    geom_smooth(
-      data = group_alignment_plot %>%
-        filter(DisplayBaseline == "Empirical human baseline"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = blue_trend_color,
-      show.legend = FALSE
-    )
-
-}
-
-# 13.2) Significant extreme-risk-averse trend
-if(length(group_extreme_riskaverse_significant) == 1 && isTRUE(group_extreme_riskaverse_significant)){
-  pan_adaptive_group <- pan_adaptive_group +
-    geom_smooth(
-      data = group_alignment_plot %>%
-        filter(DisplayBaseline == "Extreme risk-averse"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = green_trend_color,
-      show.legend = FALSE
-    )
-
-}
-
-# 13.3) Complete Panel b
-pan_adaptive_group <- pan_adaptive_group +
-  geom_line(linewidth = 0.48) +
-  geom_point(size = 1.75, stroke = 0.70) +
-  geom_text(
-    data = group_alignment_plot %>%
-      filter(DisplayBaseline == "Empirical human baseline"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = blue_color,
-    size = figure_text_size,
-    vjust = -0.95,
-    show.legend = FALSE
-  ) +
-  geom_text(
-    data = group_alignment_plot %>%
-      filter(DisplayBaseline == "Extreme risk-averse"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = green_color,
-    size = figure_text_size,
-    vjust = 1.35,
-    show.legend = FALSE
-  ) +
-  scale_color_manual(values = c("Empirical human baseline" = blue_color, "Extreme risk-averse" = green_color)) +
-  scale_shape_manual(values = c("Empirical human baseline" = 1, "Extreme risk-averse" = 2)) +
-  scale_x_continuous(limits = c(1, 9), breaks = 1:9, labels = model_labels, expand = expansion(mult = c(0.025, 0.025))) +
-  scale_y_continuous(breaks = seq(0, 100, by = 25), labels = scales::label_number(suffix = "%")) +
-  coord_cartesian(ylim = c(0, 105), clip = "off") +
-  labs(tag = "b", title = "Group-size cue", x = NULL, y = NULL, color = NULL, shape = NULL) +
-  theme_classic(base_size = 6) +
-  theme(
-    axis.text.x = element_blank(),
-    axis.ticks.x = element_blank(),
-    axis.line.x = element_blank(),
-    axis.title.x = element_blank(),
-    axis.text.y = element_text(color = "black", size = 6),
-    axis.title.y = element_blank(),
-    legend.position = "none",
-    plot.title.position = "panel",
-    plot.title = element_text(size = 6, face = "bold", hjust = 0.5),
-    plot.tag = element_text(face = "bold", size = 6),
-    plot.tag.position = c(0, 1),
-    plot.margin = margin(4, 5, 2, 4)
-  )
-
-# 13.4) Add significant Group-size blue-green trend-difference p value
-if(!is.na(group_gap_label)){
-  pan_adaptive_group <- pan_adaptive_group +
-    annotate(
-      "text",
-      x = 6.6,
-      y = 7,
-      label = group_gap_label,
-      parse = TRUE,
-      color = "black",
-      size = figure_text_size,
-      hjust = 0.5
-    )
-
-}
-pan_adaptive_group
-
-
-# 14) Panel c: Kinship cue
-pan_adaptive_kinship <- ggplot(
-  kinship_alignment_plot,
-  aes(
-    x = Generation, y = AlignmentPercent, color = DisplayBaseline, shape = DisplayBaseline, group = DisplayBaseline
-  )
-) +
-  geom_hline(yintercept = 100, linetype = "dashed", linewidth = 0.30, color = reference_color)
-
-# 14.1) Significant empirical-human trend
-if(length(kinship_human_significant) == 1 && isTRUE(kinship_human_significant)){
-  pan_adaptive_kinship <- pan_adaptive_kinship +
-    geom_smooth(
-      data = kinship_alignment_plot %>%
-        filter(DisplayBaseline == "Empirical human baseline"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = blue_trend_color,
-      show.legend = FALSE
-    )
-
-}
-
-# 14.2) Significant extreme-risk-averse trend
-if(length(kinship_extreme_riskaverse_significant) == 1 && isTRUE(kinship_extreme_riskaverse_significant)){
-  pan_adaptive_kinship <- pan_adaptive_kinship +
-    geom_smooth(
-      data = kinship_alignment_plot %>%
-        filter(DisplayBaseline == "Extreme risk-averse"),
-      aes(x = Generation, y = AlignmentPercent),
-      inherit.aes = FALSE,
-      method = "lm",
-      formula = y ~ x,
-      se = FALSE,
-      linewidth = 0.90,
-      color = green_trend_color,
-      show.legend = FALSE
-    )
-
-}
-
-# 14.3) Complete Panel c
-pan_adaptive_kinship <- pan_adaptive_kinship +
-  geom_line(linewidth = 0.48) +
-  geom_point(size = 1.75, stroke = 0.70) +
-  geom_text(
-    data = kinship_alignment_plot %>%
-      filter(DisplayBaseline == "Empirical human baseline"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = blue_color,
-    size = figure_text_size,
-    vjust = -0.95,
-    show.legend = FALSE
-  ) +
-  geom_text(
-    data = kinship_alignment_plot %>%
-      filter(DisplayBaseline == "Extreme risk-averse"),
-    aes(x = Generation, y = AlignmentPercent, label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE,
-    color = green_color,
-    size = figure_text_size,
-    vjust = 1.35,
-    show.legend = FALSE
-  ) +
-  scale_color_manual(values = c("Empirical human baseline" = blue_color, "Extreme risk-averse" = green_color)) +
-  scale_shape_manual(values = c("Empirical human baseline" = 1, "Extreme risk-averse" = 2)) +
-  scale_x_continuous(limits = c(1, 9), breaks = 1:9, labels = model_labels, expand = expansion(mult = c(0.025, 0.025))) +
-  scale_y_continuous(breaks = seq(0, 100, by = 25), labels = scales::label_number(suffix = "%")) +
-  coord_cartesian(ylim = c(0, 105), clip = "off") +
-  labs(tag = "c", title = "Kinship cue", x = "LLM generation", y = NULL, color = NULL, shape = NULL) +
-  theme_classic(base_size = 6) +
-  theme(
-    axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, color = "black", size = 6),
-    axis.text.y = element_text(color = "black", size = 6),
-    axis.title.y = element_blank(),
-    axis.title.x = element_text(color = "black", size = 6),
-    legend.position = "none",
-    plot.title.position = "panel",
-    plot.title = element_text(size = 6, face = "bold", hjust = 0.5),
-    plot.tag = element_text(face = "bold", size = 6),
-    plot.tag.position = c(0, 1),
-    plot.margin = margin(2, 5, 4, 4)
-  )
-
-# 14.4) Add significant Kinship blue-green trend-difference p value
-if(!is.na(kinship_gap_label)){
-  pan_adaptive_kinship <- pan_adaptive_kinship +
-    annotate(
-      "text",
-      x = 6.6,
-      y = 7,
-      label = kinship_gap_label,
-      parse = TRUE,
-      color = "black",
-      size = figure_text_size,
-      hjust = 0.5
-    )
-
-}
-pan_adaptive_kinship
-
-
-# 15) Final three-panel layout
-# Panel a occupies the full left column.
-# Panels b and c are stacked in the right column.
+# 9.6) Assemble the figure
 adaptive_design <- "
 AB
 AC
+DE
+DF
 "
 
-Pic_adaptive_complete <-
-  pan_adaptive_overall +
-  pan_adaptive_group +
-  pan_adaptive_kinship +
-  plot_layout(design = adaptive_design, widths = c(1, 1), heights = c(1, 1))
+Pic_adaptive_complete <- patchwork::wrap_plots(
+  A = pan_human_overall,
+  B = pan_human_group,
+  C = pan_human_kinship,
+  D = pan_consistency_overall,
+  E = pan_consistency_group,
+  F = pan_consistency_kinship,
+  design = adaptive_design,
+  widths = c(1, 1),
+  heights = c(1, 1, 1, 1)
+)
 
+print(Pic_adaptive_complete)
 
-# 16) Export final combined figure
 ggsave(
   file.path(output_dir, "viso_socialcue_complete.pdf"),
   plot = Pic_adaptive_complete,
-  width = 6,
-  height = 3,
+  width = figure_width,
+  height = figure_height,
   units = "in",
   device = grDevices::pdf
 )
 
-
-# 17) Completion messages
 message("Adaptive social cue visualization completed.")
 message("Figure saved to: ", file.path(output_dir, "viso_socialcue_complete.pdf"))

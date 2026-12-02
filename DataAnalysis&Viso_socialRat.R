@@ -6,7 +6,7 @@
 # "Outputs/Results_ToM.xlsx"
 # "Outputs/Results_moral.xlsx"
 #
-# Programmed by Feng XIAO (updated on 2026-11-14)
+# Programmed by Feng XIAO (updated on 2026-12-01)
 
 
 # 0) Preparation
@@ -14,10 +14,16 @@ pkg <- c(
   "tidyr", "dplyr", "readxl", "purrr", "stringr", "ggplot2", "patchwork", "openxlsx", "scales", "BayesFactor"
 )
 
-lapply(pkg, require, character.only = TRUE)
+invisible(lapply(pkg, function(p) {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    stop("Missing required R package: ", p, call. = FALSE)
+  }
+  library(p, character.only = TRUE)
+}))
 # Working directory (RStudio only)
-if(requireNamespace("rstudioapi", quietly = TRUE)){
-  setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  script_path <- rstudioapi::getActiveDocumentContext()$path
+  if (nzchar(script_path)) setwd(dirname(script_path))
 }
 # Global ggplot defaults
 theme_set(theme_classic(base_size = 8))
@@ -81,125 +87,104 @@ model_order <- c("3.5", "4", "4o", "4.1", "5", "5.1", "5.2", "5.3", "5.4")
 # Figure labels
 model_labels <- c("GPT-3.5", "GPT-4", "GPT-4o", "GPT-4.1", "GPT-5", "GPT-5.1", "GPT-5.2", "GPT-5.3", "GPT-5.4")
 
-# Figure colors
-blue_color <- "#3b85bd"
+# 1) Import domain-level results for both measures
+# Use the revised upstream workbooks; do not silently mix old and new analyses.
+# Human baseline alignment and directional consistency scores are averaged
+# separately, with identical equal domain weights. Consistency references
+# are uniform risk aversion, perfect detection, and uniform utilitarian choice.
+baseline_order <- c("Human baseline", "Consistency reference")
+domain_levels <- c("Social cues for adaptation", "Theory-of-mind inference",
+                   "Moral dilemma reasoning")
+n_bootstrap <- 1000L
 
-green_color <- "#9db648"
+read_domain_alignment <- function(workbook, sheet, domain) {
+  if (!file.exists(workbook)) {
+    stop("Missing upstream workbook: ", workbook, call. = FALSE)
+  }
+  raw <- openxlsx::read.xlsx(workbook, sheet = sheet)
+  required <- c("Agent", "Baseline", "AlignmentPercent")
+  if (!all(required %in% names(raw))) {
+    stop("Missing alignment columns in ", workbook, call. = FALSE)
+  }
+  data <- raw %>%
+    transmute(Agent = as.character(Agent), Generation = match(Agent, model_order),
+              Module = domain, Baseline = as.character(Baseline),
+              AlignmentPercent = as.numeric(AlignmentPercent)) %>%
+    arrange(Baseline, Generation)
 
-blue_trend_color <- scales::alpha(blue_color, 0.55)
-
-green_trend_color <- scales::alpha(green_color, 0.55)
-
-
-# 1) Import domain-level results for BOTH references.
-# Human baseline: empirical human task proportions/accuracy.
-# Extremeness alignment: existing domain-specific task references
-#   (uniform risk aversion; perfect inference accuracy; uniform utilitarian choice).
-# The 3-domain extreme-reference average is exploratory because its references
-# differ in meaning; the same equal domain weights as human alignment are used.
-standardize_baseline <- function(x){
-  dplyr::recode(as.character(x),
-                "Deterministic baseline" = "Extremeness alignment",
-                "Human baseline" = "Human baseline")
+  expected <- tidyr::expand_grid(Agent = model_order, Baseline = baseline_order)
+  keys <- data %>% select(Agent, Baseline)
+  if (nrow(data) != nrow(expected) || anyDuplicated(keys) ||
+      nrow(anti_join(expected, keys, by = c("Agent", "Baseline"))) > 0L ||
+      any(!is.finite(data$AlignmentPercent)) ||
+      any(data$AlignmentPercent < 0 | data$AlignmentPercent > 100)) {
+    stop("Invalid or outdated domain alignment data in ", workbook,
+         ". Rerun the revised upstream script (Human baseline and Consistency reference required).",
+         call. = FALSE)
+  }
+  data
 }
 
-adaptive_overall_raw <- read.xlsx(file.path(output_dir, "Results_socialcue.xlsx"), sheet = "Alignment_Overall")
+# 1.1) Social cues for adaptation
+adaptive_overall <- read_domain_alignment(
+  file.path(output_dir, "Results_socialcue.xlsx"), "Alignment_Overall", domain_levels[1])
 
-adaptive_overall <- adaptive_overall_raw %>%
-  transmute(
-    Agent = as.character(Agent),
-    Generation = match(Agent, model_order),
-    Module = "Adaptive cues",
-    Baseline = as.character(Baseline),
-    AlignmentPercent = as.numeric(AlignmentPercent)
-  ) %>%
-  filter(Agent %in% model_order, Baseline %in% c("Human baseline", "Deterministic baseline")) %>%
-  mutate(Baseline = standardize_baseline(Baseline))
+# 1.2) Theory-of-mind inference
+social_inference_overall <- read_domain_alignment(
+  file.path(output_dir, "Results_ToM.xlsx"), "Alignment_Overall", domain_levels[2])
 
-# 1.2) Social inference
-social_inference_overall_raw <- read.xlsx(file.path(output_dir, "Results_ToM.xlsx"), sheet = "Alignment_Overall")
+# 1.3) Moral dilemma reasoning (five original dilemmas only)
+normative_overall <- read_domain_alignment(
+  file.path(output_dir, "Results_moral.xlsx"), "Alignment_Original", domain_levels[3])
 
-social_inference_overall <- social_inference_overall_raw %>%
-  transmute(
-    Agent = as.character(Agent),
-    Generation = match(Agent, model_order),
-    Module = "Social inference",
-    Baseline = as.character(Baseline),
-    AlignmentPercent = as.numeric(AlignmentPercent)
-  ) %>%
-  filter(Agent %in% model_order, Baseline %in% c("Human baseline", "Deterministic baseline")) %>%
-  mutate(Baseline = standardize_baseline(Baseline))
-
-# 1.3) Normative reasoning
-normative_overall_raw <- read.xlsx(file.path(output_dir, "Results_moral.xlsx"), sheet = "Alignment_Original")
-
-normative_overall <- normative_overall_raw %>%
-  transmute(
-    Agent = as.character(Agent),
-    Generation = match(Agent, model_order),
-    Module = "Normative reasoning",
-    Baseline = as.character(Baseline),
-    AlignmentPercent = as.numeric(AlignmentPercent)
-  ) %>%
-  filter(Agent %in% model_order, Baseline %in% c("Human baseline", "Deterministic baseline")) %>%
-  mutate(Baseline = standardize_baseline(Baseline))
-
-# 1.4) Bootstrap domain-level Human-alignment results
-# Reuse bootstrap workbooks when available; otherwise run the upstream bootstrap prefix.
-load_domain_bootstrap <- function(workbook, scripts, result_object){
-  if ("Bootstrap_alignment" %in% getSheetNames(workbook)) {
-    return(read.xlsx(workbook, sheet = "Bootstrap_alignment"))
+# 1.4) Import human-alignment bootstrap replicates
+# The revised upstream Bootstrap_alignment sheets export HUMAN scores only.
+# Rerun the revised upstream analysis if a sheet is missing, rather than sourcing
+# an older script and potentially mixing analysis versions.
+read_domain_bootstrap <- function(workbook, domain) {
+  if (!"Bootstrap_alignment" %in% openxlsx::getSheetNames(workbook)) {
+    stop("Bootstrap_alignment missing in ", workbook,
+         ". Rerun the revised upstream script.", call. = FALSE)
   }
-  script <- scripts[file.exists(scripts)][1]
-
-  if (is.na(script)) stop("Upstream analysis script required for bootstrap: ", paste(scripts, collapse = " or "))
-  analysis_env <- new.env(parent = globalenv())
-
-  for (expr in parse(file = script)) {
-    eval(expr, envir = analysis_env)
-    if (exists(result_object, envir = analysis_env, inherits = FALSE)) {
-      return(map_dfr(get(result_object, envir = analysis_env, inherits = FALSE), "overall"))
-    }
+  raw <- openxlsx::read.xlsx(workbook, sheet = "Bootstrap_alignment")
+  required <- c("BootstrapID", "Agent", "Baseline", "AlignmentPercent")
+  if (!all(required %in% names(raw))) {
+    stop("Missing bootstrap columns in ", workbook, call. = FALSE)
   }
-  stop("Bootstrap results not found in ", script)
+  data <- raw %>%
+    filter(Baseline == "Human baseline") %>%
+    transmute(BootstrapID = as.numeric(BootstrapID), Agent = as.character(Agent),
+              Generation = match(Agent, model_order), Module = domain,
+              Baseline = as.character(Baseline),
+              AlignmentPercent = as.numeric(AlignmentPercent))
+
+  expected <- tidyr::expand_grid(BootstrapID = seq_len(n_bootstrap), Agent = model_order)
+  keys <- data %>% select(BootstrapID, Agent)
+  if (nrow(data) != nrow(expected) || anyDuplicated(keys) ||
+      nrow(anti_join(expected, keys, by = c("BootstrapID", "Agent"))) > 0L ||
+      any(!is.finite(data$AlignmentPercent)) ||
+      any(data$AlignmentPercent < 0 | data$AlignmentPercent > 100)) {
+    stop("Incomplete or duplicated human bootstrap data in ", workbook,
+         ". Expected 1000 replicates for each of the nine models.", call. = FALSE)
+  }
+  data
 }
 
-adaptive_bootstrap_raw <- load_domain_bootstrap(file.path(output_dir, "Results_socialcue.xlsx"), c("DataAnalysis&Viso_adaptiveCue.R", "DataAnalysis&Viso_socialcue_HolmGapAdjusted.R", "DataAnalysis&Viso_socialcue_HolmGapAdjusted.R"), "socialcue_bootstrap_results")
+adaptive_bootstrap <- read_domain_bootstrap(
+  file.path(output_dir, "Results_socialcue.xlsx"), domain_levels[1])
+social_inference_bootstrap <- read_domain_bootstrap(
+  file.path(output_dir, "Results_ToM.xlsx"), domain_levels[2])
+normative_bootstrap <- read_domain_bootstrap(
+  file.path(output_dir, "Results_moral.xlsx"), domain_levels[3])
 
-adaptive_bootstrap <- adaptive_bootstrap_raw %>%
-  transmute(
-    BootstrapID = as.integer(BootstrapID), Agent = as.character(Agent), Generation = match(Agent, model_order),
-    Module = "Adaptive cues", Baseline = as.character(Baseline), AlignmentPercent = as.numeric(AlignmentPercent)
-  ) %>%
-  filter(Agent %in% model_order, Baseline == "Human baseline")
-
-social_inference_bootstrap_raw <- load_domain_bootstrap(file.path(output_dir, "Results_ToM.xlsx"), c("DataAnalysis&Viso_socialInference.R", "DataAnalysis&Viso_ToM.R"), "tom_bootstrap_results")
-
-social_inference_bootstrap <- social_inference_bootstrap_raw %>%
-  transmute(
-    BootstrapID = as.integer(BootstrapID), Agent = as.character(Agent), Generation = match(Agent, model_order),
-    Module = "Social inference", Baseline = as.character(Baseline), AlignmentPercent = as.numeric(AlignmentPercent)
-  ) %>%
-  filter(Agent %in% model_order, Baseline == "Human baseline")
-
-normative_bootstrap_raw <- load_domain_bootstrap(file.path(output_dir, "Results_moral.xlsx"), c("DataAnalysis&Viso_normative.R", "DataAnalysis&Viso_moral.R"), "moral_bootstrap_results")
-
-normative_bootstrap <- normative_bootstrap_raw %>%
-  transmute(
-    BootstrapID = as.integer(BootstrapID), Agent = as.character(Agent), Generation = match(Agent, model_order),
-    Module = "Normative reasoning", Baseline = as.character(Baseline), AlignmentPercent =
-      as.numeric(AlignmentPercent)
-  ) %>%
-  filter(Agent %in% model_order, Baseline == "Human baseline")
+# 2) Combine the three cognitive domains
+social_module_alignment <- bind_rows(adaptive_overall, social_inference_overall,
+                                     normative_overall) %>%
+  mutate(Module = factor(Module, levels = domain_levels)) %>%
+  arrange(Generation, Module, Baseline)
 
 
-# 2) Combine three Social Rationality dimensions
-social_module_alignment <- bind_rows(adaptive_overall, social_inference_overall, normative_overall) %>%
-  mutate(Module = factor(Module, levels = c("Adaptive cues", "Social inference", "Normative reasoning"))) %>%
-  arrange(Generation, Module)
-
-
-# 3) Overall Social Rationality dual-reference alignment
+# 3) Overall social rationality: human baseline alignment and consistency
 # Equal weights across the same 3 domains, separately for each reference.
 social_overall_alignment <- social_module_alignment %>%
   group_by(Agent, Generation, Baseline) %>%
@@ -223,12 +208,12 @@ if(nrow(social_module_alignment) != 9 * 3 * 2 ||
 social_human_overall_alignment <- social_overall_alignment %>%
   filter(Baseline == "Human baseline")
 
-social_extreme_overall_alignment <- social_overall_alignment %>%
-  filter(Baseline == "Extremeness alignment")
+social_consistency_overall_alignment <- social_overall_alignment %>%
+  filter(Baseline == "Consistency reference")
 
 # 3.2) Bootstrap Overall Social Rationality Human alignment
 social_bootstrap_module_alignment <- bind_rows(adaptive_bootstrap, social_inference_bootstrap, normative_bootstrap) %>%
-  mutate(Module = factor(Module, levels = c("Adaptive cues", "Social inference", "Normative reasoning"))) %>%
+  mutate(Module = factor(Module, levels = domain_levels)) %>%
   arrange(BootstrapID, Generation, Module)
 
 social_bootstrap_overall_alignment <- social_bootstrap_module_alignment %>%
@@ -241,12 +226,21 @@ social_bootstrap_overall_alignment <- social_bootstrap_module_alignment %>%
   select(BootstrapID, Agent, Generation, Module, Baseline, AlignmentPercent, N_Modules) %>%
   arrange(BootstrapID, Generation)
 
+if (nrow(social_bootstrap_overall_alignment) != n_bootstrap * length(model_order) ||
+    any(social_bootstrap_overall_alignment$N_Modules != length(domain_levels))) {
+  stop("Incomplete three-domain bootstrap composite.", call. = FALSE)
+}
+
 social_bootstrap_rho <- social_bootstrap_overall_alignment %>%
   group_by(BootstrapID) %>%
   summarise(
     N_Models = sum(complete.cases(Generation, AlignmentPercent)), Spearman_rho =
       cor(Generation, AlignmentPercent, method = "spearman", use = "complete.obs"), .groups = "drop"
   )
+
+if (!any(is.finite(social_bootstrap_rho$Spearman_rho))) {
+  stop("No valid bootstrap Spearman correlations for human baseline alignment.", call. = FALSE)
+}
 
 social_bootstrap_ci <- social_bootstrap_rho %>%
   filter(is.finite(Spearman_rho)) %>%
@@ -283,113 +277,45 @@ social_human_trend_result <- data.frame(
 )
 
 
-# 4.2) PRIMARY: overall Extremeness-alignment trend
-# Existing task-specific references from the three upstream analyses.
-# Note: their original Bootstrap_alignment sheets contain HUMAN bootstrap only.
-# An extreme-reference CI is therefore not invented or substituted here.
-social_extreme_test <- cor.test(
-  social_extreme_overall_alignment$Generation,
-  social_extreme_overall_alignment$AlignmentPercent,
+# 4.2) PRIMARY: overall consistency trend
+# The upstream Bootstrap_alignment sheets contain human alignment only.
+# No overall consistency CI is estimated from human-only bootstrap scores.
+social_consistency_test <- cor.test(
+  social_consistency_overall_alignment$Generation,
+  social_consistency_overall_alignment$AlignmentPercent,
   method = "spearman", exact = FALSE
 )
 
-social_extreme_trend_result <- data.frame(
-  Baseline = "Extremeness alignment",
-  N_Models = sum(complete.cases(social_extreme_overall_alignment$Generation,
-                                social_extreme_overall_alignment$AlignmentPercent)),
-  Spearman_rho = unname(social_extreme_test$estimate),
+social_consistency_trend_result <- data.frame(
+  Baseline = "Consistency reference",
+  N_Models = sum(complete.cases(social_consistency_overall_alignment$Generation,
+                                social_consistency_overall_alignment$AlignmentPercent)),
+  Spearman_rho = unname(social_consistency_test$estimate),
   CI_Lower = NA_real_, CI_Upper = NA_real_,
   CI_Method = "Not estimated: source bootstrap sheet contains human baseline only",
   N_Boot_Valid = NA_integer_,
-  p_value = social_extreme_test$p.value,
-  Significant = social_extreme_test$p.value <= 0.050,
+  p_value = social_consistency_test$p.value,
+  Significant = social_consistency_test$p.value <= 0.050,
   Direction = case_when(
-    unname(social_extreme_test$estimate) > 0 ~ "Increasing alignment",
-    unname(social_extreme_test$estimate) < 0 ~ "Decreasing alignment",
+    unname(social_consistency_test$estimate) > 0 ~ "Increasing consistency",
+    unname(social_consistency_test$estimate) < 0 ~ "Decreasing consistency",
     TRUE ~ "No monotonic direction"
   )
 )
 
-
-# 5) Prepare wide Social Rationality profile
-# Wide profile for radar plots.
-social_profile <- social_module_alignment %>%
-  mutate(
-    DomainKey = case_when(
-      Module == "Adaptive cues" ~ "AdaptiveCue",
-      Module == "Social inference" ~ "SocialInference",
-      Module == "Normative reasoning" ~ "NormativeReasoning"
-    ),
-    ReferenceKey = ifelse(Baseline == "Human baseline", "Human", "Extreme"),
-    ProfileKey = paste0(DomainKey, ReferenceKey)
-  ) %>%
-  select(Agent, Generation, ProfileKey, AlignmentPercent) %>%
-  pivot_wider(names_from = ProfileKey, values_from = AlignmentPercent) %>%
-  left_join(social_human_overall_alignment %>%
-    select(Agent, OverallHumanAlignment = AlignmentPercent), by = "Agent") %>%
-  left_join(social_extreme_overall_alignment %>%
-    select(Agent, OverallExtremeAlignment = AlignmentPercent), by = "Agent") %>%
-  arrange(Generation)
 
 social_human_trend_result <- add_bayesian_trend_evidence(
   trend_table = social_human_trend_result, source_data = social_human_overall_alignment, y_col = "AlignmentPercent"
 )
-social_extreme_trend_result <- add_bayesian_trend_evidence(
-  trend_table = social_extreme_trend_result, source_data = social_extreme_overall_alignment, y_col = "AlignmentPercent"
+social_consistency_trend_result <- add_bayesian_trend_evidence(
+  trend_table = social_consistency_trend_result, source_data = social_consistency_overall_alignment, y_col = "AlignmentPercent"
 )
-social_overall_trend_result <- bind_rows(social_human_trend_result, social_extreme_trend_result)
+social_overall_trend_result <- bind_rows(social_human_trend_result, social_consistency_trend_result)
 
-# 5.2) Overall alignment difference: Extremeness minus Human baseline
-# This is the same baseline-gap definition used in the three domain analyses.
-# A positive value indicates greater alignment with the extremeness reference;
-# the primary test evaluates whether this difference changes with GPT generation.
-# One overall Spearman test; no multiple-comparison correction.
-social_overall_difference <- social_overall_alignment %>%
-  select(Agent, Generation, Baseline, AlignmentPercent) %>%
-  pivot_wider(names_from = Baseline, values_from = AlignmentPercent) %>%
-  mutate(
-    AlignmentDifference = `Extremeness alignment` - `Human baseline`
-  ) %>%
-  arrange(Generation)
-
-if(nrow(social_overall_difference) != length(model_order) ||
-   any(!complete.cases(social_overall_difference))){
-  stop("Incomplete overall alignment-difference profile: check the dual-reference input data.")
-}
-
-social_difference_test <- cor.test(
-  social_overall_difference$Generation,
-  social_overall_difference$AlignmentDifference,
-  method = "spearman", exact = FALSE
-)
-
-social_difference_trend_result <- data.frame(
-  Analysis = "Extremeness minus Human baseline alignment",
-  N_Models = sum(complete.cases(social_overall_difference$Generation,
-                                social_overall_difference$AlignmentDifference)),
-  Spearman_rho = unname(social_difference_test$estimate),
-  p_value = social_difference_test$p.value,
-  Significant = social_difference_test$p.value <= 0.050,
-  Direction = case_when(
-    unname(social_difference_test$estimate) > 0 ~ "Increasing relative extremeness alignment",
-    unname(social_difference_test$estimate) < 0 ~ "Increasing relative human baseline alignment",
-    TRUE ~ "No monotonic direction"
-  )
-)
-
-# As in the original code, report BF10 only for a nonsignificant trend.
-# No gap confidence interval is fabricated from human-only bootstrap results.
-social_difference_trend_result <- add_bayesian_trend_evidence(
-  trend_table = social_difference_trend_result,
-  source_data = social_overall_difference,
-  y_col = "AlignmentDifference"
-)
-
-# 5.3) Leave-one-domain-out robustness check
+# 5) Leave-one-domain-out robustness check
 # Recompute the equally weighted composite with two remaining domains.
 # Three omissions are tested separately for each reference, using
 # unadjusted p-values (no multiple-comparison correction).
-domain_levels <- c("Adaptive cues", "Social inference", "Normative reasoning")
 social_loo_scores <- purrr::map_dfr(domain_levels, function(removed_domain){
   social_module_alignment %>%
     filter(as.character(Module) != removed_domain) %>%
@@ -437,291 +363,144 @@ write.xlsx(
     Alignment_By_Domain = social_module_alignment,
     Alignment_Overall = social_overall_alignment,
     Alignment_Overall_Trend = social_overall_trend_result,
-    Alignment_Difference = social_overall_difference,
-    Alignment_Difference_Trend = social_difference_trend_result,
     LOO_Domain_Robustness = social_loo_trend_result,
     LOO_Domain_Scores = social_loo_scores
   ), file = file.path(output_dir, "Results_SocialRat.xlsx"), overwrite = TRUE
 )
-message("Overall Social Rationality dual-reference alignment analysis completed.")
+message("Overall social rationality analysis completed.")
 message("Results saved to: ", file.path(output_dir, "Results_SocialRat.xlsx"))
 
+# 7) Visualization: Figure 1 (two independent panels)
+# A: Human baseline alignment; B: Consistency over trials.
+# Same visual settings as the revised Figure 2 and Figure 3.
+figure_width <- 6
+figure_height <- 3
+figure_font_size <- 6
+figure_text_size <- figure_font_size / ggplot2::.pt
+blue_color <- "#3b85bd"
+green_color <- "#9db648"
+reference_line_color <- "grey70"
 
-# 7) Visualization: Overall Social Rationality trajectory
-
-# 7.1) Figure settings
-reference_color <- "grey70"
-
-# geom_text() uses mm-based sizing.
-# Convert to approximately 6 pt for Panel a.
-figure_text_size <- 6 / ggplot2::.pt
-
-# 7.2) Prepare plot data
-social_trajectory_plot <- social_overall_alignment %>%
-  mutate(Baseline = factor(Baseline,
-                           levels = c("Human baseline", "Extremeness alignment"))) %>%
-  select(Agent, Generation, Baseline, AlignmentPercent) %>%
-  arrange(Baseline, Generation)
-
-# 7.3) Extract significance flags
-social_human_significant <- social_human_trend_result$Significant[1]
-social_extreme_significant <- social_extreme_trend_result$Significant[1]
-
-# 7.4) Base trajectory panel
-pan_social_line <- ggplot(
-  social_trajectory_plot,
-  aes(x = Generation, y = AlignmentPercent,
-      color = Baseline, shape = Baseline, group = Baseline)
-) +
-  geom_hline(yintercept = 100, linetype = "dashed", linewidth = 0.30, color = reference_color)
-
-# 7.5) Fitted trend lines only when the corresponding test is significant.
-if(length(social_human_significant) == 1 && isTRUE(social_human_significant)){
-  pan_social_line <- pan_social_line +
-    geom_smooth(
-      data = social_trajectory_plot %>% filter(Baseline == "Human baseline"),
-      aes(x = Generation, y = AlignmentPercent), inherit.aes = FALSE,
-      method = "lm", formula = y ~ x, se = FALSE,
-      linewidth = 0.90, color = blue_trend_color, show.legend = FALSE
-    )
-}
-if(length(social_extreme_significant) == 1 && isTRUE(social_extreme_significant)){
-  pan_social_line <- pan_social_line +
-    geom_smooth(
-      data = social_trajectory_plot %>% filter(Baseline == "Extremeness alignment"),
-      aes(x = Generation, y = AlignmentPercent), inherit.aes = FALSE,
-      method = "lm", formula = y ~ x, se = FALSE,
-      linewidth = 0.90, color = green_trend_color, show.legend = FALSE
-    )
-}
-
-# 7.6) Both raw trajectories, labels, scales, and original theme
-pan_social_line <- pan_social_line +
-  geom_line(linewidth = 0.48) +
-  geom_point(size = 1.75, stroke = 0.70) +
-  geom_text(
-    data = social_trajectory_plot %>% filter(Baseline == "Human baseline"),
-    aes(x = Generation, y = AlignmentPercent,
-        label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE, color = blue_color,
-    size = figure_text_size, vjust = -1.00, show.legend = FALSE
-  ) +
-  geom_text(
-    data = social_trajectory_plot %>% filter(Baseline == "Extremeness alignment"),
-    aes(x = Generation, y = AlignmentPercent,
-        label = sprintf("%.1f%%", AlignmentPercent)),
-    inherit.aes = FALSE, color = green_color,
-    size = figure_text_size, vjust = 1.45, show.legend = FALSE
-  ) +
-  scale_color_manual(
-    values = c("Human baseline" = blue_color,
-               "Extremeness alignment" = green_color),
-    labels = c("Human Baseline Alignment", "Extremeness Alignment")
-  ) +
-  scale_shape_manual(
-    values = c("Human baseline" = 1,
-               "Extremeness alignment" = 2),
-    labels = c("Human Baseline Alignment", "Extremeness Alignment")
-  ) +
-  scale_x_continuous(breaks = 1:9, labels = model_labels,
-                     expand = expansion(mult = c(0.025, 0.025))) +
-  scale_y_continuous(breaks = seq(0, 100, by = 25),
-                     labels = scales::label_number(suffix = "%"),
-                     expand = expansion(mult = c(0, 0.02))) +
-  coord_cartesian(ylim = c(0, 105), clip = "off") +
-  labs(tag = "a", title = "Social rationality", x = "LLM generation",
-       y = "Alignment percentage", color = NULL, shape = NULL) +
-  theme_classic(base_size = 6) +
-  theme(
-    axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, color = "black", size = 6),
-    axis.title.x = element_text(color = "black", size = 6),
-    axis.text.y = element_text(color = "black", size = 6),
-    axis.title.y = element_text(color = "black", size = 6),
-    legend.position = c(0.50, 0.13),
-    legend.direction = "vertical",
-    legend.justification = c(0.5, 0),
-    legend.background = element_blank(),
-    legend.key.width = grid::unit(0.70, "lines"),
-    legend.key.height = grid::unit(0.70, "lines"),
-    legend.text = element_text(size = 6),
-    plot.title.position = "panel",
-    plot.title = element_text(size = 6, face = "bold", hjust = 0.5),
-    plot.tag = element_text(face = "bold", size = 6),
-    plot.tag.position = c(0, 1),
-    plot.margin = margin(t = 3, r = 5, b = 4, l = 4)
-  )
-
-pan_social_line
-
-
-# 8) Radar visualization
-# Radar scores are expressed as proportions from 0 to 1.
-#
-# Each radar overlays Human baseline (blue) and Extremeness alignment (green).
-# The outer grid boundary is 100% alignment to the corresponding reference.
-radar_profile_all <- social_profile %>%
-  mutate(
-    Agent = factor(Agent, levels = model_order),
-    AdaptiveCueHuman = AdaptiveCueHuman / 100,
-    SocialInferenceHuman = SocialInferenceHuman / 100,
-    NormativeReasoningHuman = NormativeReasoningHuman / 100,
-    AdaptiveCueExtreme = AdaptiveCueExtreme / 100,
-    SocialInferenceExtreme = SocialInferenceExtreme / 100,
-    NormativeReasoningExtreme = NormativeReasoningExtreme / 100,
-    OverallHumanAlignment = OverallHumanAlignment / 100,
-    OverallExtremeAlignment = OverallExtremeAlignment / 100
-  ) %>%
-  arrange(Agent)
-
-# 8.1) Radar axes
-radar_axes <- data.frame(
-  Dimension = c("Adaptive cues", "Social inference", "Normative reasoning"),
-  AxisOrder = 1:3,
-  Angle = c(pi / 2, 7 * pi / 6, 11 * pi / 6)
-)
-
-# 8.2) Function to draw one radar
-make_radar_plot <- function(current_model, show_b = FALSE){
-  radar_scale <- 1.50
-
-  # Dimension-specific Human-alignment values
-  human_values <- c(
-    as.numeric(current_model$AdaptiveCueHuman),
-    as.numeric(current_model$SocialInferenceHuman),
-    as.numeric(current_model$NormativeReasoningHuman)
-  )
-
-  # Existing extreme-reference values in the same three axes
-  extreme_values <- c(
-    as.numeric(current_model$AdaptiveCueExtreme),
-    as.numeric(current_model$SocialInferenceExtreme),
-    as.numeric(current_model$NormativeReasoningExtreme)
-  )
-
-  # Human and extreme-reference coordinates
-  human_data <- radar_axes %>%
-    mutate(Value = human_values, x = radar_scale * Value * cos(Angle), y = radar_scale * Value * sin(Angle))
-  extreme_data <- radar_axes %>%
-    mutate(Value = extreme_values, x = radar_scale * Value * cos(Angle), y = radar_scale * Value * sin(Angle))
-
-  # Simplified radar grid
-  grid_levels <- c(0.50, 1.00)
-
-  radar_grid <- tidyr::expand_grid(Radius = grid_levels, radar_axes) %>%
-    mutate(x = radar_scale * Radius * cos(Angle), y = radar_scale * Radius * sin(Angle)) %>%
-    arrange(Radius, AxisOrder)
-
-  radar_grid_closed <- radar_grid %>%
-    group_by(Radius) %>%
-    group_modify(~ bind_rows(.x, .x[1, ])) %>%
-    ungroup()
-
-  # Radar spokes
-  radar_spokes <- radar_axes %>%
-    mutate(xend = radar_scale * cos(Angle), yend = radar_scale * sin(Angle))
-
-  # Dimension labels
-  adaptive_label <- data.frame(x = 0, y = 1.58, Label = "Adaptive cues")
-
-  social_label <- data.frame(x = -1.43, y = -0.93, Label = "Social\ninference")
-
-  normative_label <- data.frame(x = 1.43, y = -0.93, Label = "Normative\nreasoning")
-
-  # Panel b label
-  b_label <- data.frame(x = -1.56, y = 1.91, Label = "b")
-
-  # Draw radar
-  radar_plot <- ggplot() +
-    geom_path(data = radar_grid_closed, aes(x = x, y = y, group = Radius), linewidth = 0.18, color = "grey88") +
-    geom_segment(data = radar_spokes, aes(x = 0, y = 0, xend = xend, yend = yend), linewidth = 0.18, color = "grey85") +
-    geom_polygon(
-      data = extreme_data,
-      aes(x = x, y = y),
-      fill = green_color,
-      color = green_color,
-      alpha = 0.12,
-      linewidth = 0.45
+# 7.2) Shared plotting helper
+plot_social_panel <- function(reference, panel_tag, panel_title,
+                                show_x_text = TRUE,
+                                show_x_title = FALSE,
+                                show_y_title = FALSE) {
+  
+  plot_data <- social_overall_alignment %>%
+    filter(Baseline == reference) %>%
+    arrange(Generation)
+  
+  trend_data <- social_overall_trend_result %>%
+    filter(Baseline == reference)
+  
+  if (nrow(plot_data) != length(model_order) ||
+      !identical(as.integer(plot_data$Generation), seq_along(model_order)) ||
+      any(!is.finite(plot_data$AlignmentPercent)) ||
+      nrow(trend_data) != 1L) {
+    stop("Incomplete or duplicated Figure 1 data for ",
+         reference, call. = FALSE)
+  }
+  
+  panel_color <- if (reference == "Human baseline") blue_color else green_color
+  
+  y_title <- if (reference == "Human baseline") {
+    "Human baseline alignment"
+  } else {
+    "Consistency over trials"
+  }
+  
+  p <- ggplot(plot_data, aes(x = Generation, y = AlignmentPercent)) +
+    geom_hline(yintercept = 100,
+               linetype = "dotted",
+               linewidth = 0.30,
+               color = reference_line_color)
+  
+  # significant trend only
+  if (isTRUE(trend_data$Significant[[1]])) {
+    p <- p +
+      geom_smooth(method = "lm", formula = y ~ x, se = FALSE,
+                  linewidth = 0.65, linetype = "solid",
+                  color = scales::alpha(panel_color, 0.90))
+  }
+  
+  p <- p +
+    geom_line(linewidth = 0.50, color = panel_color) +
+    geom_point(shape = 16, size = 1.05, color = panel_color) +
+    geom_text(aes(label = sprintf("%.1f%%", AlignmentPercent)),
+              color = panel_color, size = figure_text_size, vjust = -0.85) +
+    scale_x_continuous(
+      breaks = seq_along(model_order),
+      labels = model_labels,
+      limits = c(0.5, length(model_order) + 0.5),
+      expand = expansion(mult = 0)
     ) +
-    geom_polygon(
-      data = human_data,
-      aes(x = x, y = y),
-      fill = blue_color,
-      color = blue_color,
-      alpha = 0.12,
-      linewidth = 0.45
+    scale_y_continuous(
+      breaks = seq(0, 100, by = 25),
+      labels = scales::label_number(suffix = "%"),
+      expand = expansion(mult = 0)
     ) +
-    geom_text(data = adaptive_label, aes(x = x, y = y, label = Label), size = 1.10, color = "black") +
-    geom_text(
-      data = social_label,
-      aes(x = x, y = y, label = Label),
-      size = 1.05,
-      lineheight = 0.84,
-      hjust = 0.5,
-      color = "black"
+    coord_cartesian(ylim = c(0, 108), clip = "off") +
+    labs(
+      tag = paste0(panel_tag, "."),
+      title = panel_title,
+      x = if (show_x_title) "LLM generation" else NULL,
+      y = if (show_y_title) y_title else NULL
     ) +
-    geom_text(
-      data = normative_label,
-      aes(x = x, y = y, label = Label),
-      size = 1.05,
-      lineheight = 0.84,
-      hjust = 0.5,
-      color = "black"
-    ) +
-    labs(title = paste0("GPT-", as.character(current_model$Agent))) +
-    coord_equal(xlim = c(-1.52, 1.52), ylim = c(-1.05, 1.90), clip = "off") +
-    theme_void() +
+    theme_classic(base_size = figure_font_size) +
     theme(
-      legend.position = "none",
-      plot.title = element_text(size = 5.5, face = "bold", hjust = 0.5, color = "black", margin = margin(b = 0)),
-      plot.margin = margin(t = 0, r = -3, b = 0, l = -3, unit = "pt")
+      axis.text.x = element_text(
+        angle = 45, hjust = 1, vjust = 1,
+        color = "black", size = figure_font_size
+      ),
+      axis.text.y = element_text(color = "black", size = figure_font_size),
+      axis.title = element_text(color = "black", size = figure_font_size),
+      axis.title.y = element_text(margin = margin(r = 4)),
+      plot.title.position = "panel",
+      plot.title = element_text(
+        size = figure_font_size, face = "bold", hjust = 0
+      ),
+      plot.tag = element_text(
+        size = figure_font_size, face = "bold"
+      ),
+      plot.tag.position = c(0, 1),
+      plot.margin = margin(4, 5, 4, 5),
+      legend.position = "none"
     )
-
-  if(show_b){
-    radar_plot <- radar_plot +
-      geom_text(
-        data = b_label,
-        aes(x = x, y = y, label = Label),
-        size = 2.8,
-        fontface = "bold",
-        hjust = 0,
-        vjust = 1,
-        color = "black"
-      )
-
+  
+  if (!show_x_text) {
+    p <- p + theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      axis.title.x = element_blank(),
+      axis.line.x = element_blank()
+    )
   }
-  return(radar_plot)
+  
+  p
 }
 
-# 8.3) Generate nine radar panels
-radar_plot_list <- lapply(
-  seq_len(nrow(radar_profile_all)),
-  function(i){
-    make_radar_plot(radar_profile_all[ i, ], show_b = i == 1)
-  }
+# 7.3) Side-by-side panels
+pan_social_human <- plot_social_panel(
+  reference = "Human baseline", panel_tag = "A",
+  panel_title = "Social rationality",
+  show_x_text = TRUE, show_x_title = TRUE, show_y_title = TRUE
+)
+pan_social_consistency <- plot_social_panel(
+  reference = "Consistency reference", panel_tag = "B",
+  panel_title = "Social rationality",
+  show_x_text = TRUE, show_x_title = TRUE, show_y_title = TRUE
 )
 
-
-# 9) Combine nine radar panels
-pan_social_radar <- wrap_plots(radar_plot_list, ncol = 3, nrow = 3, byrow = TRUE) +
-  plot_layout(widths = c(1, 1, 1), heights = c(1, 1, 1))
-
-pan_social_radar
-
-
-# 10) Combine overall trajectory and radar profiles
-Pic_social_complete <-
-  pan_social_line +
-  pan_social_radar +
-  plot_layout(widths = c(0.85, 1.35))
-
-# 10.1) Export final figure
+Pic_social_complete <- patchwork::wrap_plots(
+  pan_social_human, pan_social_consistency,
+  ncol = 2, widths = c(1, 1)
+)
+print(Pic_social_complete)
 ggsave(
   file.path(output_dir, "viso_social_rationality.pdf"),
-  plot = Pic_social_complete,
-  width = 6,
-  height = 3,
-  units = "in",
-  device = grDevices::pdf
+  plot = Pic_social_complete, width = figure_width, height = figure_height,
+  units = "in", device = grDevices::pdf
 )
-message("Social Rationality visualization completed.")
+message("Social rationality visualization completed.")
 message("Figure saved to: ", file.path(output_dir, "viso_social_rationality.pdf"))
